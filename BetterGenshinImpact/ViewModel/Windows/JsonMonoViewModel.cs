@@ -4,6 +4,7 @@ using BetterGenshinImpact.View.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Windows;
@@ -24,11 +25,14 @@ public partial class JsonMonoViewModel : ObservableObject
         try
         {
             JsonPath = path;
-            JsonText = Global.ReadAllTextIfExist(JsonPath)!;
+            if (File.Exists(JsonPath))
+            {
+                JsonText = Global.ReadAllTextIfExist(JsonPath)!;
+            }
         }
         catch (Exception e)
         {
-            MessageBox.Error("读取黑白名单出错：" + e.ToString());
+            ThemedMessageBox.Error("读取黑白名单出错：" + e.ToString());
         }
     }
 
@@ -41,7 +45,7 @@ public partial class JsonMonoViewModel : ObservableObject
         }
         catch (Exception e)
         {
-            MessageBox.Error("保存失败：" + e.ToString());
+            ThemedMessageBox.Error("保存失败：" + e.ToString());
             return;
         }
 
@@ -52,7 +56,7 @@ public partial class JsonMonoViewModel : ObservableObject
         }
         catch (Exception e)
         {
-            MessageBox.Error("保存失败：" + e.ToString());
+            ThemedMessageBox.Error("保存失败：" + e.ToString());
         }
     }
 

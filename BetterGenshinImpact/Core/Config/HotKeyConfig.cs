@@ -1,4 +1,4 @@
-﻿using BetterGenshinImpact.Model;
+using BetterGenshinImpact.Model;
 using CommunityToolkit.Mvvm.ComponentModel;
 using System;
 
@@ -83,6 +83,12 @@ public partial class HotKeyConfig : ObservableObject
     private string _quickBuyHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
 
     [ObservableProperty]
+    private string _oneKeyClaimRewardHotkey = "";
+
+    [ObservableProperty]
+    private string _oneKeyClaimRewardHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
+
+    [ObservableProperty]
     private string _quickSereniteaPotHotkey = "";
 
     [ObservableProperty]
@@ -100,6 +106,13 @@ public partial class HotKeyConfig : ObservableObject
 
     [ObservableProperty]
     private string _quickTeleportTickHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
+    
+    // 技能CD提示开关
+    [ObservableProperty]
+    private string _skillCdEnabledHotkey = "";
+
+    [ObservableProperty]
+    private string _skillCdEnabledHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
 
     // 截图
     [ObservableProperty]
@@ -107,6 +120,13 @@ public partial class HotKeyConfig : ObservableObject
 
     [ObservableProperty]
     private string _takeScreenshotHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
+
+    // Recognition 模板素材制作
+    [ObservableProperty]
+    private string _recognitionTemplateEditorHotkey = "";
+
+    [ObservableProperty]
+    private string _recognitionTemplateEditorHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
 
     [ObservableProperty]
     private string _turnAroundHotkey = "";
@@ -155,6 +175,13 @@ public partial class HotKeyConfig : ObservableObject
 
     [ObservableProperty]
     private string _autoFishingGameHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
+
+    // 自动烹饪开始/停止
+    [ObservableProperty]
+    private string _autoCookGameHotkey = "";
+
+    [ObservableProperty]
+    private string _autoCookGameHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
 
     // 自动寻路
     [ObservableProperty]
@@ -212,6 +239,13 @@ public partial class HotKeyConfig : ObservableObject
     [ObservableProperty]
     private string _logBoxDisplayHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
 
+    // 遮罩指标栏展示
+    [ObservableProperty]
+    private string _overlayMetricsDisplayHotkey = "";
+
+    [ObservableProperty]
+    private string _overlayMetricsDisplayHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
+
     // 键鼠录制/停止
     [ObservableProperty]
     private string _keyMouseMacroRecordHotkey = "";
@@ -230,4 +264,18 @@ public partial class HotKeyConfig : ObservableObject
 
     [ObservableProperty]
     private string _cancelTaskHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
+    
+    // 停止任意独立任务
+    [ObservableProperty]
+    private string _onedragonHotkey = "";
+
+    [ObservableProperty]
+    private string _onedragonHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
+
+    // 地图遮罩开关
+    [ObservableProperty]
+    private string _mapMaskEnabledHotkey = "";
+
+    [ObservableProperty]
+    private string _mapMaskEnabledHotkeyType = HotKeyTypeEnum.KeyboardMonitor.ToString();
 }

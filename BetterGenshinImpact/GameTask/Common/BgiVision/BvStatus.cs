@@ -1,33 +1,73 @@
-﻿using BetterGenshinImpact.GameTask.Common.Element.Assets;
+using BetterGenshinImpact.Core.Recognition;
+using BetterGenshinImpact.GameTask.AutoFight.Assets;
+using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using BetterGenshinImpact.GameTask.Model.Area;
 using BetterGenshinImpact.GameTask.QuickTeleport.Assets;
+using BetterGenshinImpact.Helpers;
+using BetterGenshinImpact.GameTask.I18n;
 using OpenCvSharp;
 using System;
+using System.Globalization;
 using System.Linq;
-using System.Threading.Tasks;
-using BetterGenshinImpact.Core.Recognition;
-using BetterGenshinImpact.Core.Simulator;
-using BetterGenshinImpact.GameTask.AutoFight;
-using Vanara.PInvoke;
+using System.Text.RegularExpressions;
 using System.Threading;
-using BetterGenshinImpact.GameTask.AutoFight.Assets;
-using BetterGenshinImpact.GameTask.AutoSkip.Assets;
-using BetterGenshinImpact.GameTask.GameLoading.Assets;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+
 
 namespace BetterGenshinImpact.GameTask.Common.BgiVision;
 
-/// <summary>
-/// 模仿OpenCv的静态类
-/// 用于原神的各类识别与控制操作
-///
-/// 此处主要是对游戏内的一些状态进行识别
-/// </summary>
+public enum GameUiCategory
+{
+    Unknown,
+    Main,
+    Talk,
+    BigMap
+}
+
 public static partial class Bv
 {
-    public static string WhichGameUi()
+    public static GameUiCategory WhichGameUi()
     {
-        throw new NotImplementedException();
+        using var region = TaskControl.CaptureToRectArea();
+        return WhichGameUi(region);
     }
+
+    public static GameUiCategory WhichGameUi(ImageRegion region)
+    {
+        if (IsInTalkUi(region))
+        {
+            return GameUiCategory.Talk;
+        }
+
+        if (IsInBigMapUi(region))
+        {
+            return GameUiCategory.BigMap;
+        }
+
+        if (IsInMainUi(region))
+        {
+            return GameUiCategory.Main;
+        }
+
+        return GameUiCategory.Unknown;
+    }
+
+    public static GameUiCategory WhichGameUiForTriggers(ImageRegion region)
+    {
+        if (IsInTalkUi(region))
+        {
+            return GameUiCategory.Talk;
+        }
+
+        if (IsInBigMapUi(region))
+        {
+            return GameUiCategory.BigMap;
+        }
+
+        return GameUiCategory.Unknown;
+    }
+
 
     /// <summary>
     /// 是否在主界面
@@ -36,7 +76,8 @@ public static partial class Bv
     /// <returns></returns>
     public static bool IsInMainUi(ImageRegion captureRa)
     {
-        return captureRa.Find(ElementAssets.Instance.PaimonMenuRo).IsExist();
+        using var ra = captureRa.Find(ElementRecognition.Get("PaimonMenu", captureRa));
+        return ra.IsExist() && !IsInRevivePrompt(captureRa);
     }
 
     /// <summary>
@@ -61,13 +102,53 @@ public static partial class Bv
     }
 
     /// <summary>
+    /// 是否在秘境中
+    /// </summary>
+    /// <param name="captureRa"></param>
+    /// <returns></returns>
+    public static bool IsInDomain(ImageRegion captureRa)
+    {
+        using var matchRegion = captureRa.Find(ElementRecognition.Get("InDomain", captureRa));
+        if (matchRegion.IsEmpty())
+        {
+            return false;
+        }
+
+        bool IsWhite(int r, int g, int b)
+        {
+            return (r >= 240 && r <= 255) &&
+                   (g >= 240 && g <= 255) &&
+                   (b >= 240 && b <= 255);
+        }
+
+        // 若全部为白色则视为不在秘境中
+        var samplePoints = new[]
+        {
+            new Point(matchRegion.X + matchRegion.Width / 2, matchRegion.Y + matchRegion.Height / 2),
+            new Point(matchRegion.X + matchRegion.Width / 4, matchRegion.Y + matchRegion.Height / 4),
+            new Point(matchRegion.X + matchRegion.Width * 3 / 4, matchRegion.Y + matchRegion.Height / 4),
+            new Point(matchRegion.X + matchRegion.Width / 4, matchRegion.Y + matchRegion.Height * 3 / 4),
+            new Point(matchRegion.X + matchRegion.Width * 3 / 4, matchRegion.Y + matchRegion.Height * 3 / 4)
+        };
+
+        bool allWhite = samplePoints.All(pt =>
+        {
+            var v = captureRa.SrcMat.At<Vec3b>(pt.Y, pt.X);
+            return IsWhite(v.Item2, v.Item1, v.Item0);
+        });
+
+        return !allWhite && !IsInRevivePrompt(captureRa);
+    }
+
+    /// <summary>
     /// 在任意可以关闭的UI界面（识别关闭按钮）
     /// </summary>
     /// <param name="captureRa"></param>
     /// <returns></returns>
     public static bool IsInAnyClosableUi(ImageRegion captureRa)
     {
-        return captureRa.Find(QuickTeleportAssets.Instance.MapCloseButtonRo).IsExist();
+        using var ra = captureRa.Find(RecognitionAssets.Get("QuickTeleport", "MapCloseButton", captureRa));
+        return ra.IsExist();
     }
 
     /// <summary>
@@ -77,7 +158,8 @@ public static partial class Bv
     /// <returns></returns>
     public static bool IsInPartyViewUi(ImageRegion captureRa)
     {
-        return captureRa.Find(ElementAssets.Instance.PartyBtnChooseView).IsExist();
+        using var ra = captureRa.Find(ElementRecognition.Get("PartyBtnChooseView", captureRa));
+        return ra.IsExist();
     }
 
     /// <summary>
@@ -88,7 +170,11 @@ public static partial class Bv
     /// <returns></returns>
     public static async Task<bool> WaitForPartyViewUi(CancellationToken ct, int retryTimes = 5)
     {
-        return await NewRetry.WaitForAction(() => IsInPartyViewUi(TaskControl.CaptureToRectArea()), ct, retryTimes);
+        return await NewRetry.WaitForAction(() =>
+        {
+            using var ra = TaskControl.CaptureToRectArea();
+            return IsInPartyViewUi(ra);
+        }, ct, retryTimes);
     }
 
     /// <summary>
@@ -98,7 +184,14 @@ public static partial class Bv
     /// <returns></returns>
     public static bool IsInBigMapUi(ImageRegion captureRa)
     {
-        return captureRa.Find(QuickTeleportAssets.Instance.MapScaleButtonRo).IsExist();
+        using var scaleRa = captureRa.Find(RecognitionAssets.Get("QuickTeleport", "MapScaleButton", captureRa));
+        if (scaleRa.IsExist())
+        {
+            return true;
+        }
+
+        using var settingsRa = captureRa.Find(RecognitionAssets.Get("QuickTeleport", "MapSettingsButton", captureRa));
+        return settingsRa.IsExist();
     }
 
     /// <summary>
@@ -109,12 +202,13 @@ public static partial class Bv
     /// <returns></returns>
     public static bool BigMapIsUnderground(ImageRegion captureRa)
     {
-        return captureRa.Find(QuickTeleportAssets.Instance.MapUndergroundSwitchButtonRo).IsExist();
+        using var ra = captureRa.Find(RecognitionAssets.Get("QuickTeleport", "MapUndergroundSwitchButton", captureRa));
+        return ra.IsExist();
     }
 
     public static double GetBigMapScale(ImageRegion region)
     {
-        var scaleRa = region.Find(QuickTeleportAssets.Instance.MapScaleButtonRo);
+        using var scaleRa = region.Find(RecognitionAssets.Get("QuickTeleport", "MapScaleButton", region));
         if (scaleRa.IsEmpty())
         {
             throw new Exception("当前未处于大地图界面，不能使用GetBigMapScale方法");
@@ -130,8 +224,10 @@ public static partial class Bv
 
     public static MotionStatus GetMotionStatus(ImageRegion captureRa)
     {
-        var spaceExist = captureRa.Find(ElementAssets.Instance.SpaceKey).IsExist();
-        var xExist = captureRa.Find(ElementAssets.Instance.XKey).IsExist();
+        using var spaceRa = captureRa.Find(ElementRecognition.Get("SpaceKey", captureRa));
+        var spaceExist = spaceRa.IsExist();
+        using var xRa = captureRa.Find(ElementRecognition.Get("XKey", captureRa));
+        var xExist = xRa.IsExist();
         if (spaceExist)
         {
             return xExist ? MotionStatus.Climb : MotionStatus.Fly;
@@ -147,9 +243,9 @@ public static partial class Bv
     /// </summary>
     /// <param name="region"></param>
     /// <returns></returns>
-    public static bool IsInRevivePrompt(ImageRegion region)
+    internal static bool IsInRevivePrompt(ImageRegion region)
     {
-        using var confirmRectArea = region.Find(AutoFightAssets.Instance.ConfirmRa);
+        using var confirmRectArea = region.Find(RecognitionAssets.Get("AutoFight", "Confirm", region));
         if (!confirmRectArea.IsEmpty())
         {
             var list = region.FindMulti(new RecognitionObject
@@ -157,7 +253,9 @@ public static partial class Bv
                 RecognitionType = RecognitionTypes.Ocr,
                 RegionOfInterest = new Rect(0, 0, region.Width, region.Height / 2)
             });
-            if (list.Any(r => r.Text.Contains("复苏")))
+
+            string revival = GameTextService.Instance.Get(GameTextKeys.Common.Revive);
+            if (list.Any(r => r.Text.Contains(revival)))
             {
                 return true;
             }
@@ -178,7 +276,9 @@ public static partial class Bv
             RecognitionType = RecognitionTypes.Ocr,
             RegionOfInterest = new Rect(0, region.Height / 4 * 3, region.Width, region.Height / 4)
         });
-        var r = list.FirstOrDefault(r => r.Text.Contains("复苏"));
+
+        string revival = GameTextService.Instance.Get(GameTextKeys.Common.Revive);
+        using var r = list.FirstOrDefault(r => r.Text.Contains(revival));
         if (r != null)
         {
             r.Click();
@@ -211,7 +311,16 @@ public static partial class Bv
     /// <returns></returns>
     public static bool IsInBlessingOfTheWelkinMoon(ImageRegion captureRa)
     {
-        return captureRa.Find(GameLoadingAssets.Instance.WelkinMoonRo).IsExist();
+        var ra = captureRa;
+
+        using var girlRa = ra.Find(RecognitionAssets.Get("GameLoading", "GirlMoon", ra));
+        if (girlRa.IsExist())
+        {
+            return true;
+        }
+
+        using var moonRa = ra.Find(RecognitionAssets.Get("GameLoading", "WelkinMoon", ra));
+        return moonRa.IsExist();
     }
 
     /// <summary>
@@ -221,7 +330,8 @@ public static partial class Bv
     /// <returns></returns>
     public static bool IsInTalkUi(ImageRegion captureRa)
     {
-        return captureRa.Find(AutoSkipAssets.Instance.DisabledUiButtonRo).IsExist();
+        using var ra = captureRa.Find(RecognitionAssets.Get("AutoSkip", "DisabledUiButton", captureRa.Width, captureRa.Height));
+        return ra.IsExist();
     }
 
     /// <summary>
@@ -232,7 +342,60 @@ public static partial class Bv
     /// <returns></returns>
     public static async Task<bool> WaitAndSkipForTalkUi(CancellationToken ct, int retryTimes = 5)
     {
-        return await NewRetry.WaitForAction(() => IsInTalkUi(TaskControl.CaptureToRectArea()), ct, retryTimes, 500);
+        return await NewRetry.WaitForAction(() =>
+        {
+            using var ra = TaskControl.CaptureToRectArea();
+            return IsInTalkUi(ra);
+        }, ct, retryTimes, 500);
+    }
+
+    /// <summary>
+    /// 是否存在提示框/确认框
+    /// 黑白款都能识别
+    /// </summary>
+    /// <param name="captureRa"></param>
+    /// <returns></returns>
+    public static bool IsInPromptDialog(ImageRegion captureRa)
+    {
+        using var ra = captureRa.Find(ElementRecognition.Get("PromptDialogLeftBottomStar", captureRa));
+        return ra.IsExist();
+    }
+    
+    
+        
+    /// <summary>
+    /// 通过 OCR 识别当前角色的 UID
+    /// </summary>
+    /// <returns>UID 数字，如果识别失败则返回 0</returns>
+    public static int Uid()
+    {
+        try
+        {
+            var x = 1683;
+            var y = 1051;
+            var width = 234;
+            var height = 28;
+            var scale = TaskContext.Instance().SystemInfo.AssetScale;
+            
+            x = (int)Math.Round(x * scale);
+            y = (int)Math.Round(y * scale);
+            width = (int)Math.Round(width * scale);
+            height = (int)Math.Round(height * scale);
+            
+            using var region = TaskControl.CaptureToRectArea();
+            var recognitionObjectOcr = RecognitionObject.Ocr(x, y, width, height);
+            var res = region.Find(recognitionObjectOcr);
+            if (res?.Text == null) return 0;
+            var matches = Regex.Matches(res.Text, @"\d+");
+            if (matches.Count == 0) return 0;
+            var numberStr = string.Join("", matches.Select(m => m.Value));
+            return int.TryParse(numberStr, out var uid) ? uid : 0;
+        }
+        catch (Exception e)
+        {
+            TaskControl.Logger.LogError(e, "OCR 识别 UID 异常");
+            return 0;
+        }
     }
 }
 

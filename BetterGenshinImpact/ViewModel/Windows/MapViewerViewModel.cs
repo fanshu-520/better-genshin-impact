@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -14,24 +14,49 @@ using BetterGenshinImpact.GameTask.Common.Map;
 using BetterGenshinImpact.Helpers;
 using System.Linq;
 using BetterGenshinImpact.Core.Recognition.OpenCv;
+using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.Common.Map.Maps;
+using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
 
 namespace BetterGenshinImpact.ViewModel.Windows;
 
-public partial class MapViewerViewModel : ObservableObject
+/// <summary>
+/// TODO 需要支持更多地图
+/// </summary>
+public partial class MapViewerViewModel : ObservableObject, IDisposable
 {
     [ObservableProperty]
     private WriteableBitmap _mapBitmap;
 
-    private readonly Mat _all256Map = new(Global.Absolute(@"Assets/Map/mainMap256Block.png"));
+    // private readonly Mat _all256Map = new(Global.Absolute(@"Assets/Map/mainMap256Block.png"));
 
-    private Mat _currentPathingMap = new();  // 2048级别
+    private Mat _currentPathingMap = new(); // 2048级别
 
     private Rect _currentPathingRect = new(); // 2048级别
 
-    public MapViewerViewModel()
+    private readonly string _mapName;
+
+    private Mat _mapImage;
+
+    private int _scale = 1;
+
+    private bool _disposed;
+
+    public MapViewerViewModel(string mapName)
     {
-        var center = MapCoordinate.GameToMain2048(0, 0);
-        _mapBitmap = ClipMat(new Point2f((float)center.x, (float)center.y)).ToWriteableBitmap();
+        if (string.IsNullOrEmpty(mapName))
+        {
+            mapName = nameof(MapTypes.Teyvat);
+        }
+
+        _mapName = mapName;
+        Init(mapName);
+        var matchingMethod = TaskContext.Instance().Config.PathingConditionConfig.MapMatchingMethod;
+        var center = MapManager.GetMap(_mapName, matchingMethod).ConvertGenshinMapCoordinatesToImageCoordinates(new Point2f(512, 512));
+        using (var initialClip = ClipMat(new Point2f(center.X, center.Y)))
+        {
+            _mapBitmap = initialClip.ToWriteableBitmap();
+        }
         WeakReferenceMessenger.Default.Register<PropertyChangedMessage<object>>(this, (sender, msg) =>
         {
             if (msg.PropertyName == "SendCurrentPosition")
@@ -42,7 +67,8 @@ public partial class MapViewerViewModel : ObservableObject
                     try
                     {
                         MapBitmap.Lock();
-                        WriteableBitmapConverter.ToWriteableBitmap(ClipMat((Point2f)msg.NewValue), MapBitmap);
+                        using var clip = ClipMat((Point2f)msg.NewValue);
+                        WriteableBitmapConverter.ToWriteableBitmap(clip, MapBitmap);
                     }
                     catch (Exception ex)
                     {
@@ -57,30 +83,98 @@ public partial class MapViewerViewModel : ObservableObject
             else if (msg.PropertyName == "UpdateCurrentPathing")
             {
                 Debug.WriteLine("更新当前追踪的路径图像");
-                _currentPathingMap = GenTaskMat((PathingTask)msg.NewValue);
+                var newPathingMap = GenTaskMat((PathingTask)msg.NewValue);
+                var oldPathingMap = _currentPathingMap;
+                _currentPathingMap = newPathingMap;
+                oldPathingMap.Dispose();
             }
         });
     }
 
-    public Mat ClipMat(Point2f pos)
+    private void Init(string mapName)
     {
-        var len = 256;
-        pos = new Point2f(pos.X - _currentPathingRect.X, pos.Y - _currentPathingRect.Y);
-        Rect rect = new((int)pos.X - len, (int)pos.Y - len, len * 2, len * 2);
-        // 实现剪切 Mat 的逻辑
-        if (_currentPathingMap.Empty())
+        if (mapName == MapTypes.Teyvat.ToString())
         {
-            Debug.WriteLine("_currentPathingMap 未初始化");
-            return new Mat(_all256Map, new Rect(rect.X / 8, rect.Y / 8, rect.Width, rect.Height));
+            _mapImage = new Mat(Global.Absolute(@"Assets/Map/Teyvat/Teyvat_0_256.png"));
+            // 最特殊，图像坐标是 2048 级别的，路径展示窗口是 256 级别的
+            _scale = 2048 / 256;
+        }
+        else if (mapName == MapTypes.TheChasm.ToString())
+        {
+            _mapImage = new Mat(Global.Absolute(@"Assets/Map/TheChasm/TheChasm_0_1024.png"));
+        }
+        else if (mapName == MapTypes.Enkanomiya.ToString())
+        {
+            _mapImage = new Mat(Global.Absolute(@"Assets/Map/Enkanomiya/Enkanomiya_0_1024.png"));
+        }
+        else if (mapName == MapTypes.SeaOfBygoneEras.ToString())
+        {
+            _mapImage = new Mat(Global.Absolute(@"Assets/Map/SeaOfBygoneEras/SeaOfBygoneEras_0_1024.png"));
+        }
+        else if (mapName == MapTypes.AncientSacredMountain.ToString())
+        {
+            _mapImage = new Mat(Global.Absolute(@"Assets/Map/AncientSacredMountain/AncientSacredMountain_0_1024.png"));
+        }
+        else if (mapName == MapTypes.TempleOfSpace.ToString())
+        {
+            _mapImage = new Mat(Global.Absolute(@"Assets/Map/TempleOfSpace/TempleOfSpace_0_1024.png"));
+        }
+        else if (mapName == MapTypes.MoonCanon.ToString())
+        {
+            _mapImage = new Mat(Global.Absolute(@"Assets/Map/MoonCanon/MoonCanon_0_1024.png"));
         }
         else
         {
-            Mat clipMat = new(_currentPathingMap, rect);
-            clipMat = clipMat.Clone();
-            // 绘制中心点
-            Cv2.Circle(clipMat, new Point(len, len), 3, new Scalar(0, 255, 0), 2);
-            return clipMat;
+            throw new Exception("暂时不支持展示路径的地图类型:" + mapName);
         }
+    }
+
+    public Mat ClipMat(Point2f pos)
+    {
+        try
+        {
+            var len = 256;
+            pos = new Point2f(pos.X - _currentPathingRect.X, pos.Y - _currentPathingRect.Y);
+            Rect rect = new((int)pos.X - len, (int)pos.Y - len, len * 2, len * 2);
+            // 处理越界
+            if (rect.X < 0)
+            {
+                rect.X = 0;
+            }
+            if (rect.Y < 0)
+            {
+                rect.Y = 0;
+            }
+            if (rect.X + rect.Width > _mapImage.Width)
+            {
+                rect.Width = _mapImage.Width - rect.X;
+            }
+            if (rect.Y + rect.Height > _mapImage.Height)
+            {
+                rect.Height = _mapImage.Height - rect.Y;
+            }
+            // 实现剪切 Mat 的逻辑
+            if (_currentPathingMap.Empty())
+            {
+                Debug.WriteLine("_currentPathingMap 未初始化");
+                return new Mat(_mapImage, new Rect(rect.X / _scale, rect.Y / _scale, rect.Width, rect.Height));
+            }
+            else
+            {
+                using var clipView = new Mat(_currentPathingMap, rect);
+                var clipMat = clipView.Clone();
+                // 绘制中心点
+                Cv2.Circle(clipMat, new Point(len, len), 3, new Scalar(0, 255, 0), 2);
+                return clipMat;
+            }
+        }
+        catch
+        {
+            // 返回一张全黑的图
+            var blackMat = new Mat(256, 256, MatType.CV_8UC3, new Scalar(0, 0, 0));
+            return blackMat;
+        }
+
     }
 
     /// <summary>
@@ -94,11 +188,13 @@ public partial class MapViewerViewModel : ObservableObject
         var points = pathingTask.Positions;
         var mapPoints = points.Select(ConvertToMapPoint).ToList();
         var offsetRect = CalcRect(mapPoints);
-        var offsetRect256 = new Rect(offsetRect.X / 8, offsetRect.Y / 8, offsetRect.Width / 8, offsetRect.Height / 8);
+        var offsetRectZoom = new Rect(offsetRect.X / _scale, offsetRect.Y / _scale, offsetRect.Width / _scale, offsetRect.Height / _scale);
 
-        // 把 _all256Map 的局部转化为 2048 级别
-        Mat taskMat = new Mat(_all256Map, offsetRect256);
-        taskMat = ResizeHelper.Resize(taskMat, 2048d / 256d);
+        // 把 map 的局部转化为 实际展示图（提瓦特是256，其他的1024） 级别
+        using var taskMatView = new Mat(_mapImage, offsetRectZoom);
+        var taskMat = _scale == 1
+            ? taskMatView.Clone()
+            : ResizeHelper.Resize(taskMatView, _scale);
 
         // 设置线条粗细
         int thickness = 2;
@@ -141,7 +237,8 @@ public partial class MapViewerViewModel : ObservableObject
 
     private Point ConvertToMapPoint(Waypoint point)
     {
-        var (x, y) = MapCoordinate.GameToMain2048(point.X, point.Y);
+        var matchingMethod = TaskContext.Instance().Config.PathingConditionConfig.MapMatchingMethod;
+        var (x, y) = MapManager.GetMap(_mapName, matchingMethod).ConvertGenshinMapCoordinatesToImageCoordinates(new Point2f((float)point.X, (float)point.Y));
         return new Point(x, y);
     }
 
@@ -181,5 +278,18 @@ public partial class MapViewerViewModel : ObservableObject
     private void DrawLine(Mat mat, Point startPoint, Point endPoint, Scalar color, int thickness)
     {
         Cv2.Line(mat, startPoint, endPoint, color, thickness);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        WeakReferenceMessenger.Default.UnregisterAll(this);
+        _currentPathingMap.Dispose();
+        _mapImage.Dispose();
     }
 }

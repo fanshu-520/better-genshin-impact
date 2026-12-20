@@ -1,6 +1,8 @@
 ﻿using BetterGenshinImpact.GameTask.Common.Map;
 using OpenCvSharp;
 using System;
+using BetterGenshinImpact.GameTask.Common.Map.Maps;
+using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
 
 namespace BetterGenshinImpact.GameTask.AutoTrackPath.Model;
 
@@ -23,10 +25,12 @@ public class GiPathPoint
 
     public static GiPathPoint BuildFrom(Point2f point, int index)
     {
-        var pt = MapCoordinate.Main2048ToGame(point);
+        var matchingMethod = TaskContext.Instance().Config.PathingConditionConfig.MapMatchingMethod;
+        var pt = MapManager.GetMap(MapTypes.Teyvat, matchingMethod).ConvertImageCoordinatesToGenshinMapCoordinates(point);
         return new GiPathPoint
         {
-            Pt = pt,
+            // pt will not be null
+            Pt = pt ?? new Point2f(0, 0),
             MatchPt = point,
             Index = index,
             Time = DateTime.Now

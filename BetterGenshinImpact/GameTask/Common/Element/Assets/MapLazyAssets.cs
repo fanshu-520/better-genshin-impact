@@ -1,26 +1,27 @@
-﻿using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.GameTask.AutoTrackPath.Model;
-using BetterGenshinImpact.Service;
-using OpenCvSharp;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text.Json;
-using BetterGenshinImpact.Model;
+using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
+using Newtonsoft.Json;
 
 namespace BetterGenshinImpact.GameTask.Common.Element.Assets;
 
-public class MapLazyAssets : Singleton<MapLazyAssets>
+public sealed class MapLazyAssets
 {
+    private static readonly Lazy<MapLazyAssets> Cache = new(() => new MapLazyAssets(), true);
+    private readonly Dictionary<string, GiTpPosition> _domainPositionMap = new();
+    private readonly Dictionary<string, GiTpPosition> _goddessPositions = new();
+    private readonly List<string> _domainNameList = [];
+    private readonly Dictionary<string, List<GiTpPosition>> _countryToDomains = new();
 
-    // 2048 区块下，存在传送点的最大面积，识别结果比这个大的话，需要点击放大
-
-    // 传送点信息
-    public readonly List<GiTpPosition> TpPositions;
+    // 不同场景的传送点信息
+    public IReadOnlyDictionary<string, GiWorldScene> ScenesDic { get; }
 
     // 每个地区点击后处于的中心位置
-    public readonly Dictionary<string, double[]> CountryPositions = new()
+    public IReadOnlyDictionary<string, double[]> CountryPositions { get; } = new Dictionary<string, double[]>
     {
         { "蒙德", [-876, 2278] },
         { "璃月", [270, -666] },
@@ -28,28 +29,60 @@ public class MapLazyAssets : Singleton<MapLazyAssets>
         { "须弥", [2877, -374] },
         { "枫丹", [4515, 3631] },
         { "纳塔", [8973.5, -1879.1] },
+        { "挪德卡莱", [9542.25, 1661.84] },
+        { "至冬", [6755.051, 9480.659] }
     };
-    
-    public readonly Dictionary<string, GiTpPosition> DomainPositionMap = new();
-    public readonly Dictionary<string, GiTpPosition> GoddessPositions = new();
-    public readonly List<String> DomainNameList = [];
-    // 反方向行走的副本
-    public readonly List<string> DomainBackwardList = ["无妄引咎密宫", "芬德尼尔之顶"];
 
-    public MapLazyAssets()
+    public IReadOnlyDictionary<string, GiTpPosition> DomainPositionMap => _domainPositionMap;
+    public IReadOnlyDictionary<string, GiTpPosition> GoddessPositions => _goddessPositions;
+
+    public IReadOnlyList<string> DomainNameList => _domainNameList;
+    public IReadOnlyDictionary<string, List<GiTpPosition>> CountryToDomains => _countryToDomains;
+
+    private MapLazyAssets()
     {
         var json = File.ReadAllText(Global.Absolute(@"GameTask\AutoTrackPath\Assets\tp.json"));
-        TpPositions = JsonSerializer.Deserialize<List<GiTpPosition>>(json, ConfigService.JsonOptions) ?? throw new System.Exception("tp.json deserialize failed");
-        
+        var worldScenes = Newtonsoft.Json.Linq.JObject.Parse(json)["data"]?.ToObject<List<GiWorldScene>>() ?? throw new Exception("tp.json deserialization failed");
+        ScenesDic = worldScenes.ToDictionary(x => x.MapName, x => x);
+
+
         // 取出秘境 description=Domain
-        foreach (var tp in TpPositions.Where(tp => (tp.Description == "材料本"|| tp.Description == "圣遗物本")))
+        var teyvatTpPositions = ScenesDic[nameof(MapTypes.Teyvat)].Points;
+        foreach (var tp in teyvatTpPositions.Where(tp => tp.Type == "BlessDomain" || tp.Type == "ForgeryDomain" || tp.Type == "MasteryDomain"))
         {
-            DomainPositionMap[tp.Name] = tp;
-            DomainNameList.Add(tp.Name);
+            _domainPositionMap[tp.Name!] = tp;
+            _domainNameList.Add(tp.Name!);
+
+            if (!string.IsNullOrEmpty(tp.Country))
+            {
+                if (!_countryToDomains.ContainsKey(tp.Country))
+                {
+                    _countryToDomains[tp.Country] = [];
+                }
+
+                _countryToDomains[tp.Country].Add(tp);
+            }
         }
-        foreach (var tp in TpPositions.Where(tp => (tp.Type == "Goddess")))
+
+        foreach (var tp in teyvatTpPositions.Where(tp => (tp.Type == "Goddess")))
         {
-            GoddessPositions[tp.Id] = tp;
+            _goddessPositions[tp.Id] = tp;
         }
+    }
+
+    public static MapLazyAssets Get()
+    {
+        return Cache.Value;
+    }
+
+    public string? GetCountryByDomain(string domain)
+    {
+        if (string.IsNullOrEmpty(domain)) return null;
+        if (DomainPositionMap.TryGetValue(domain, out var tp))
+        {
+            return tp.Country;
+        }
+
+        return null;
     }
 }

@@ -1,4 +1,4 @@
-﻿using BetterGenshinImpact.GameTask.AutoFight.Model;
+using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.Model;
 using CommunityToolkit.Mvvm.ComponentModel;
 using System;
@@ -6,13 +6,20 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
+using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.AutoPathing.Model;
+using BetterGenshinImpact.GameTask.Common;
+using Microsoft.Extensions.Logging;
 
 namespace BetterGenshinImpact.Core.Config;
 
 [Serializable]
 public partial class PathingConditionConfig : ObservableObject
 {
-    // 路径追踪条件配置
+    [ObservableProperty]
+    private string _mapMatchingMethod = "TemplateMatch";
+    
+    // 地图追踪条件配置
     [ObservableProperty]
     private ObservableCollection<Condition> _partyConditions = [];
 
@@ -22,10 +29,31 @@ public partial class PathingConditionConfig : ObservableObject
     // 只在传送传送点时复活
     [ObservableProperty]
     private bool _onlyInTeleportRecover = false;
-    
+
+    // 低血量回复时机
+    private RecoverTiming? _recoverTiming;
+
+    public RecoverTiming RecoverTiming
+    {
+        get
+        {
+            if (_recoverTiming is null)
+            {
+                // 首次读取时从旧字段自动迁移
+                _recoverTiming = RecoverTimingMigration.Migrate(_onlyInTeleportRecover);
+            }
+            return _recoverTiming.Value;
+        }
+        set => SetProperty(ref _recoverTiming, value);
+    }
+
     // 使用小道具的间隔时间(ms)
     [ObservableProperty]
     private int _useGadgetIntervalMs = 0;
+    
+    // 启用自动吃药功能
+    [ObservableProperty]
+    private bool _autoEatEnabled = false;
 
     public static PathingConditionConfig Default => new()
     {
@@ -119,7 +147,7 @@ public partial class PathingConditionConfig : ObservableObject
         {
             if (avatarCondition.Result == "循环短E" || avatarCondition.Result == "循环长E")
             {
-                foreach (var avatar in combatScenes.Avatars)
+                foreach (var avatar in combatScenes.GetAvatars())
                 {
                     if (avatarCondition is { Object: not null } && avatarCondition.Object.Contains(avatar.Name))
                     {
@@ -127,12 +155,12 @@ public partial class PathingConditionConfig : ObservableObject
                         if (avatarCondition.Result == "循环长E")
                         {
                             partyConfig.GuardianElementalSkillLongPress = true;
-                            partyConfig.GuardianElementalSkillSecondInterval = avatar.SkillHoldCd.ToString(CultureInfo.CurrentCulture);
+                            partyConfig.GuardianElementalSkillSecondInterval = avatar.CombatAvatar.SkillHoldCd.ToString(CultureInfo.CurrentCulture);
                         }
                         else
                         {
                             partyConfig.GuardianElementalSkillLongPress = false;
-                            partyConfig.GuardianElementalSkillSecondInterval = avatar.SkillCd.ToString(CultureInfo.CurrentCulture);
+                            partyConfig.GuardianElementalSkillSecondInterval = avatar.CombatAvatar.SkillCd.ToString(CultureInfo.CurrentCulture);
                         }
                         break;
                     }
@@ -149,9 +177,9 @@ public partial class PathingConditionConfig : ObservableObject
         {
             if (avatarCondition.Result == "作为主要行走角色")
             {
-                foreach (var avatar in combatScenes.Avatars)
+                foreach (var avatar in combatScenes.GetAvatars())
                 {
-                    if (avatarCondition is { Object: not null } && avatarCondition.Object.Contains(avatar.Name))
+                    if (avatarCondition is not null && avatarCondition.Object.Contains(avatar.Name))
                     {
                         partyConfig.MainAvatarIndex = avatar.Index.ToString();
                         break;

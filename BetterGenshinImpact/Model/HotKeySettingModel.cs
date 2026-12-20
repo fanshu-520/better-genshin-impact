@@ -1,7 +1,12 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+﻿using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.AutoFight;
+using BetterGenshinImpact.Service.I18n;
+using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Fischless.HotkeyCapture;
 using System;
+using System.ComponentModel;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Windows.Forms;
@@ -23,10 +28,14 @@ public partial class HotKeySettingModel : ObservableObject
 
     [ObservableProperty] private string _hotKeyTypeName;
 
+    public string LocalizedHotKeyTypeName => HotKeyType.ToLocalizedName();
+
     [ObservableProperty]
     private ObservableCollection<HotKeySettingModel> _children = [];
 
     public string FunctionName { get; set; }
+
+    public string LocalizedFunctionName => I18nService.Instance.Translate(FunctionName);
 
     public bool IsExpanded => true;
 
@@ -65,6 +74,7 @@ public partial class HotKeySettingModel : ObservableObject
     {
         FunctionName = functionName;
         IsDirectory = true;
+        PropertyChangedEventManager.AddHandler(I18nService.Instance, OnI18nPropertyChanged, nameof(I18nService.Revision));
     }
 
     public HotKeySettingModel(string functionName, string configPropertyName, string hotkey, string hotKeyTypeCode, Action<object?, KeyPressedEventArgs>? onKeyPressAction, bool isHold = false)
@@ -77,6 +87,7 @@ public partial class HotKeySettingModel : ObservableObject
         OnKeyPressAction = onKeyPressAction;
         IsHold = isHold;
         SwitchHotkeyTypeEnabled = !isHold;
+        PropertyChangedEventManager.AddHandler(I18nService.Instance, OnI18nPropertyChanged, nameof(I18nService.Revision));
     }
 
     public void RegisterHotKey()
@@ -108,7 +119,8 @@ public partial class HotKeySettingModel : ObservableObject
                 {
                     MouseMonitorHook = new MouseHook
                     {
-                        IsHold = IsHold
+                        IsHold = IsHold,
+                        ConfigPropertyName = ConfigPropertyName
                     };
 
                     if (OnKeyPressAction != null)
@@ -138,7 +150,8 @@ public partial class HotKeySettingModel : ObservableObject
                     }
                     KeyboardMonitorHook = new KeyboardHook
                     {
-                        IsHold = IsHold
+                        IsHold = IsHold,
+                        ConfigPropertyName = ConfigPropertyName
                     };
                     if (OnKeyPressAction != null)
                     {
@@ -169,17 +182,46 @@ public partial class HotKeySettingModel : ObservableObject
 
     private void OnKeyPressed(object? sender, KeyPressedEventArgs e)
     {
+        if (ShouldBlockGlobalRegister())
+        {
+            return;
+        }
+
         OnKeyPressAction?.Invoke(sender, e);
     }
 
     private void OnKeyDown(object? sender, KeyPressedEventArgs e)
     {
+        if (ShouldBlockGlobalRegister())
+        {
+            return;
+        }
+
         OnKeyDownAction?.Invoke(sender, e);
     }
 
     private void OnKeyUp(object? sender, KeyPressedEventArgs e)
     {
+        if (ShouldBlockGlobalRegister())
+        {
+            ResetBlockedKeyUpState();
+            return;
+        }
+
         OnKeyUpAction?.Invoke(sender, e);
+    }
+
+    private bool ShouldBlockGlobalRegister()
+    {
+        return HotKeyType == HotKeyTypeEnum.GlobalRegister && ChatUiHotkeyGuard.ShouldBlockHotkey(ConfigPropertyName);
+    }
+
+    private void ResetBlockedKeyUpState()
+    {
+        if (string.Equals(ConfigPropertyName, nameof(HotKeyConfig.OneKeyFightHotkey), StringComparison.Ordinal))
+        {
+            OneKeyFightTask.Instance.KeyUp();
+        }
     }
 
     public void UnRegisterHotKey()
@@ -194,5 +236,17 @@ public partial class HotKeySettingModel : ObservableObject
     {
         HotKeyType = HotKeyType == HotKeyTypeEnum.GlobalRegister ? HotKeyTypeEnum.KeyboardMonitor : HotKeyTypeEnum.GlobalRegister;
         HotKeyTypeName = HotKeyType.ToChineseName();
+        OnPropertyChanged(nameof(LocalizedHotKeyTypeName));
+    }
+
+    private void OnI18nPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(I18nService.Revision))
+        {
+            return;
+        }
+
+        OnPropertyChanged(nameof(LocalizedFunctionName));
+        OnPropertyChanged(nameof(LocalizedHotKeyTypeName));
     }
 }

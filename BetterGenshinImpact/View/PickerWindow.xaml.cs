@@ -1,64 +1,105 @@
-﻿using BetterGenshinImpact.Helpers.DpiAwareness;
+using BetterGenshinImpact.Core.Simulator;
+using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.Helpers;
+using BetterGenshinImpact.Helpers.DpiAwareness;
+using BetterGenshinImpact.Helpers.Ui;
+using BetterGenshinImpact.View.Windows;
+using Microsoft.Extensions.Logging;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
-using Vanara.PInvoke;
 using System.Windows.Media;
-using System.Collections.Generic;
 using System.Windows.Media.Imaging;
-using System.Runtime.InteropServices;
+using Vanara.PInvoke;
+using Wpf.Ui.Controls;
 
 namespace BetterGenshinImpact.View;
 
-public partial class PickerWindow : Window
+public class CapturableWindow
 {
-    private static readonly string[] _ignoreProcesses = ["applicationframehost", "shellexperiencehost", "systemsettings", "winstore.app", "searchui"];
-    private bool _isSelected = false;
-    public PickerWindow()
+    public IntPtr Handle { get; }
+    public string Name { get; }
+    public string ProcessName { get; }
+    public ImageSource? Icon { get; }
+
+    public CapturableWindow(IntPtr handle, string name, string processName, ImageSource? icon)
+    {
+        Handle = handle;
+        Name = name;
+        ProcessName = processName;
+        Icon = icon;
+    }
+}
+
+public partial class PickerWindow : FluentWindow
+{
+    private bool _isSelected;
+    private readonly bool _captureTest;
+
+    private const User32.WindowStylesEx IgnoreExStyle = User32.WindowStylesEx.WS_EX_TOOLWINDOW |
+                                                        User32.WindowStylesEx.WS_EX_NOREDIRECTIONBITMAP |
+                                                        User32.WindowStylesEx.WS_EX_LAYERED;
+
+    public PickerWindow(bool captureTest = false)
     {
         InitializeComponent();
         this.InitializeDpiAwareness();
+        
+        SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
+        MouseLeftButtonDown += PickerWindow_MouseLeftButtonDown;
+        _captureTest = captureTest;
     }
-    public class CapturableWindow
+    
+    private void OnSourceInitialized(object? sender, EventArgs e)
     {
-        public string Name { get; set; }
-        public string ProcessName { get; set; }
-
-        public IntPtr Handle { get; set; }
-        public ImageSource Icon { get; set; }
+        WindowHelper.TryApplySystemBackdrop(this);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         FindWindows();
     }
+    private void PickerWindow_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        // 当用户按住鼠标左键时，允许拖拽窗口
+        if (e.ButtonState == System.Windows.Input.MouseButtonState.Pressed)
+        {
+            this.DragMove();
+        }
+    }
 
-    public bool PickCaptureTarget(IntPtr hWnd,out IntPtr PickedWindow)
+    public bool PickCaptureTarget(IntPtr hWnd, out IntPtr pickedWindow)
     {
         new WindowInteropHelper(this).Owner = hWnd;
         ShowDialog();
-        if(!_isSelected)
+        if (!_isSelected)
         {
-            PickedWindow = IntPtr.Zero;
+            pickedWindow = IntPtr.Zero;
             return false;
         }
-        PickedWindow = ((CapturableWindow?)WindowList.SelectedItem)?.Handle ?? IntPtr.Zero;
+        pickedWindow = ((CapturableWindow?)WindowList.SelectedItem)?.Handle ?? IntPtr.Zero;
         return true;
     }
 
-    private unsafe void FindWindows()
+    private void FindWindows()
     {
         var wih = new WindowInteropHelper(this);
         var windows = new List<CapturableWindow>();
-        
+
         User32.EnumWindows((hWnd, lParam) =>
         {
-            if (!User32.IsWindowVisible(hWnd) || wih.Handle == hWnd)
+            if (!User32.IsWindowVisible(hWnd) || wih.Handle == (IntPtr)hWnd)
+                return true;
+
+            var exStyle = User32.GetWindowLong<User32.WindowStylesEx>(hWnd, User32.WindowLongFlags.GWL_EXSTYLE);
+            if ((exStyle & IgnoreExStyle) != 0)
                 return true;
 
             var title = new StringBuilder(1024);
@@ -68,26 +109,22 @@ public partial class PickerWindow : Window
 
             _ = User32.GetWindowThreadProcessId(hWnd, out var processId);
             var process = Process.GetProcessById((int)processId);
-            if (_ignoreProcesses.Contains(process.ProcessName.ToLower()))
-                return true;
 
-            // 获取窗口图标
+            // 获取窗口图标 - 转换 HWND 为 IntPtr
             var icon = GetWindowIcon((IntPtr)hWnd);
-            
-            windows.Add(new CapturableWindow
-            {
-                Handle = (IntPtr)hWnd,
-                Name = title.ToString(),
-                ProcessName = process.ProcessName,
-                Icon = icon
-            });
+
+            windows.Add(new CapturableWindow((IntPtr)hWnd, title.ToString(), process.ProcessName, icon));
 
             return true;
         }, IntPtr.Zero);
 
-        WindowList.ItemsSource = windows;
+        var sortedWindows = windows.OrderByDescending(IsGenshinWindow)
+            .ThenByDescending(x => x.Handle).ToList();
+
+        WindowList.ItemsSource = sortedWindows;
     }
-    private ImageSource GetWindowIcon(IntPtr hWnd)
+
+    private ImageSource? GetWindowIcon(IntPtr hWnd)
     {
         try
         {
@@ -126,36 +163,40 @@ public partial class PickerWindow : Window
         // 如果获取失败，返回一个默认图标或null
         return null;
     }
-    private bool IsGenshinWindow(string windowName)
+
+    private static bool IsGenshinWindow(CapturableWindow window)
     {
-        // 判断是否包含原神相关的进程名 TODO：更加健壮的判断
-        return windowName == "原神";
+        return window is
+        { Name: "原神", ProcessName: "YuanShen" } or
+        { Name: "云·原神", ProcessName: "Genshin Impact Cloud Game" } or
+        { Name: "Genshin Impact", ProcessName: "GenshinImpact" } or
+        { Name: "Genshin Impact · Cloud", ProcessName: "Genshin Impact Cloud" };
     }
 
-    private bool AskIsThisGenshinImpact(string windowName)
+    private static bool AskIsThisGenshinImpact(CapturableWindow window)
     {
-        var res = MessageBox.Question(
+        var res = ThemedMessageBox.Question(
             $"""
             这看起来不像是原神，确定要选择这个窗口吗？
-        
-            当前选择的窗口：{windowName}
+
+            当前选择的窗口：{window.Name} ({window.ProcessName})
             """,
             "确认选择",
-            MessageBoxButton.YesNo,
-            MessageBoxResult.No
+            System.Windows.MessageBoxButton.YesNo,
+            System.Windows.MessageBoxResult.No
         );
-        return res == MessageBoxResult.Yes;
+        return res == System.Windows.MessageBoxResult.Yes;
     }
 
     private void WindowsOnMouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        var selectedWindow = WindowList.SelectedItem as CapturableWindow;
-        if (selectedWindow == null) return;
+        if (WindowList.SelectedItem is not CapturableWindow selectedWindow)
+            return;
 
         // 如果不是原神窗口，询问用户是否确认
-        if (!IsGenshinWindow(selectedWindow.Name))
+        if (!_captureTest && !IsGenshinWindow(selectedWindow))
         {
-            if (!AskIsThisGenshinImpact(selectedWindow.Name))
+            if (!AskIsThisGenshinImpact(selectedWindow))
             {
                 return;
             }
@@ -163,10 +204,25 @@ public partial class PickerWindow : Window
         _isSelected = true;
         Close();
     }
-}
 
-public struct CapturableWindow
-{
-    public string Name { get; set; }
-    public IntPtr Handle { get; set; }
+    private void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        WindowHelper.TryApplySystemBackdrop(this);
+        FindWindows();
+    }
+
+    private void FluentWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            _isSelected = false;
+            Close();
+        }
+    }
+
+    private void cancelButton_Click(object sender, RoutedEventArgs e)
+    {
+        _isSelected = false;
+        Close();
+    }
 }

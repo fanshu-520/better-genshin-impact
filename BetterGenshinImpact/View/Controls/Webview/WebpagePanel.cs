@@ -4,11 +4,14 @@ using Microsoft.Web.WebView2.Wpf;
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Security.AccessControl;
 using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
+using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.Helpers;
 
 namespace BetterGenshinImpact.View.Controls.Webview;
 
@@ -23,6 +26,8 @@ public class WebpagePanel : UserControl
     public string? DownloadFolderPath { get; set; }
 
     public Action? OnWebViewInitializedAction { get; set; }
+    
+    public Action<CoreWebView2NavigationCompletedEventArgs>? OnNavigationCompletedAction { get; set; }
 
     public WebpagePanel()
     {
@@ -45,10 +50,37 @@ public class WebpagePanel : UserControl
             };
             _webView.CoreWebView2InitializationCompleted += WebView_CoreWebView2InitializationCompleted;
             _webView.NavigationStarting += NavigationStarting_CancelNavigation;
+            _webView.NavigationCompleted += WebView_NavigationCompleted;
+
             Content = _webView;
         }
     }
-
+    
+    // public WebpagePanel(WebView2 webView2)
+    // {
+    //     if (!IsWebView2Available())
+    //     {
+    //         Content = CreateDownloadButton();
+    //     }
+    //     else
+    //     {
+    //         EnsureWebView2DataFolder();
+    //         _webView = webView2;
+    //         webView2.CreationProperties = new CoreWebView2CreationProperties
+    //         {
+    //             UserDataFolder = Path.Combine(new FileInfo(Environment.ProcessPath!).DirectoryName!, @"WebView2Data\\"),
+    //         };
+    //         webView2.CoreWebView2InitializationCompleted += WebView_CoreWebView2InitializationCompleted;
+    //         webView2.NavigationStarting += NavigationStarting_CancelNavigation;
+    //         Content = webView2;
+    //     }
+    // }
+    private void WebView_NavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        // 调用外部设置的导航完成 Action
+        OnNavigationCompletedAction?.Invoke(e);
+    }
+    
     private void WebView_CoreWebView2InitializationCompleted(object? sender, CoreWebView2InitializationCompletedEventArgs e)
     {
         if (e.IsSuccess)
@@ -122,17 +154,46 @@ public class WebpagePanel : UserControl
         _currentUri = _webView.Source;
     }
 
-    public void NavigateToHtml(string html)
+    public void NavigateToHtml(string htmlContentOrUrl)
     {
         _webView?.EnsureCoreWebView2Async()
             .ContinueWith(_ => SpinWait.SpinUntil(() => _initialized))
-            .ContinueWith(_ => Dispatcher.Invoke(() => _webView?.NavigateToString(html)));
+            .ContinueWith(_ => Dispatcher.Invoke(() => 
+            {
+                // 检查是否是URL（以file:或http开头）
+                if (htmlContentOrUrl.StartsWith("file:") || htmlContentOrUrl.StartsWith("http"))
+                {
+                    // 如果是URL，使用Navigate方法
+                    _webView?.CoreWebView2?.Navigate(htmlContentOrUrl);
+                    _currentUri = new Uri(htmlContentOrUrl);
+                }
+                else
+                {
+                    // 如果是HTML内容，使用NavigateToString方法
+                    _webView?.NavigateToString(htmlContentOrUrl);
+                }
+            }));
+    }
+
+    public void NavigateToMd(string md, string backgroundColor = "#2b2b2b")
+    {
+        md = WebUtility.HtmlEncode(md);
+        string md2html = File.ReadAllText(Global.Absolute(@"Assets\Strings\md2html.html"), Encoding.UTF8);
+        var html = md2html.Replace("{{content}}", md).Replace("#202020", backgroundColor);
+        NavigateToHtml(html);
     }
 
     private void NavigationStarting_CancelNavigation(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
         if (e.Uri.StartsWith("data:")) // when using NavigateToString
             return;
+            
+        // 允许file:和http:开头的URL导航（用于大型HTML内容）
+        if (e.Uri.StartsWith("file:") || e.Uri.StartsWith("http:") || e.Uri.StartsWith("https:"))
+        {
+            if (_currentUri != null && e.Uri == _currentUri.ToString())
+                return;
+        }
 
         var newUri = new Uri(e.Uri);
         if (newUri != _currentUri) e.Cancel = true;

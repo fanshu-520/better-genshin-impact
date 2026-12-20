@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
@@ -27,24 +27,27 @@ public class MapPuzzle
 
     public static void PutAll()
     {
+        var folder = @"E:\HuiTask\更好的原神\地图匹配\拼图结果\7.2";
+        Directory.CreateDirectory(folder);
+        
         // 保存2048大图
-        // var img2048 = Put(2048);
-        // Cv2.ImWrite(@"E:\HuiTask\更好的原神\地图匹配\有用的素材\5.2\map_52_2048.png", img2048);
+        var img2048 = Put(2048);
+        Cv2.ImWrite(@$"{folder}\map_2048.png", img2048);
         
         // 保存1024
         var img1024 = Put(1024);
-        Cv2.ImWrite(@"E:\HuiTask\更好的原神\地图匹配\有用的素材\5.2\map_52_1024.png", img1024);
+        Cv2.ImWrite(@$"{folder}\map_1024.png", img1024);
         
         // 保存256
-        // var grayImage = new Mat();
-        // Cv2.CvtColor(img1024.Resize(new Size(img1024.Width / 4, img1024.Height / 4), 0, 0, InterpolationFlags.Cubic), grayImage, ColorConversionCodes.BGR2GRAY);
-        // Cv2.ImWrite(@"E:\HuiTask\更好的原神\地图匹配\有用的素材\5.2\map_52_256.png", grayImage);
+        var grayImage = new Mat();
+        Cv2.CvtColor(img2048.Resize(new Size(img2048.Width / 8, img2048.Height / 8), 0, 0, InterpolationFlags.Cubic), grayImage, ColorConversionCodes.BGR2GRAY);
+        Cv2.ImWrite(@$"{folder}\Teyvat_0_256.png", grayImage);
 
     }
     
     public static Mat Put(int block = 2048)
     {
-        string folderPath = @"E:\HuiTask\更好的原神\地图匹配\UI_Map_5.2"; // 图片文件夹路径
+        string folderPath = @"E:\HuiTask\更好的原神\地图匹配\地图块素材\UI_Map_最新"; // 图片文件夹路径
         string pattern = @"UI_MapBack_([-+]?\d+)_([-+]?\d+)(.*)";
         var images = Directory.GetFiles(folderPath, "*.png", SearchOption.TopDirectoryOnly); // 获取所有图片文件路径
 

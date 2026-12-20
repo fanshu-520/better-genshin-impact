@@ -1,6 +1,6 @@
-﻿using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.Core.Input;
+using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.Core.Script;
-using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.Core.Simulator.Extensions;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.GameTask.AutoTrackPath.Model;
@@ -9,11 +9,10 @@ using BetterGenshinImpact.GameTask.Common.BgiVision;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using BetterGenshinImpact.GameTask.Common.Map;
 using BetterGenshinImpact.GameTask.Model.Area;
-using BetterGenshinImpact.GameTask.Model.Enum;
+
 using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Helpers.Extensions;
 using BetterGenshinImpact.Service;
-using BetterGenshinImpact.View.Drawable;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
@@ -24,6 +23,8 @@ using System.IO;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using BetterGenshinImpact.GameTask.Common.Map.Maps;
+using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
 using Vanara.PInvoke;
 using static BetterGenshinImpact.GameTask.Common.TaskControl;
 
@@ -86,8 +87,7 @@ public class AutoTrackPathTask
         }
         finally
         {
-            VisionContext.Instance().DrawContent.ClearAll();
-            TaskTriggerDispatcher.Instance().SetCacheCaptureMode(DispatcherCaptureModeEnum.NormalTrigger);
+            TaskContext.Instance().Runtime?.MaskWindowDrawingBoard.ClearAll();
             Logger.LogInformation("→ {Text}", "自动路线结束");
 
             if (hasLock)
@@ -101,8 +101,6 @@ public class AutoTrackPathTask
     {
         SystemControl.ActivateWindow();
         Logger.LogInformation("→ {Text}", "自动路线，启动！");
-        TaskTriggerDispatcher.Instance().SetCacheCaptureMode(DispatcherCaptureModeEnum.OnlyCacheCapture);
-        Sleep(TaskContext.Instance().Config.TriggerInterval * 5, _ct); // 等待缓存图像
     }
 
     public async Task DoTask()
@@ -194,7 +192,7 @@ public class AutoTrackPathTask
 
                 // var moveAngle = (int)(_targetAngle - angle);
                 // Debug.WriteLine($"旋转到目标角度：{_targetAngle}，鼠标平移{moveAngle}单位");
-                // Simulation.SendInput.Mouse.MoveMouseBy(moveAngle, 0);
+                // InputHub.Foreground.Mouse.MoveMouseBy(moveAngle, 0);
                 Sleep(60);
             }
         });
@@ -211,7 +209,8 @@ public class AutoTrackPathTask
                 var miniMapMat = GetMiniMapMat(ra) ?? throw new InvalidOperationException("当前不在主界面");
 
                 // 注意游戏坐标系的角度是顺时针的
-                var currMapImageAvatarPos = EntireMap.Instance.GetMiniMapPositionByFeatureMatch(miniMapMat);
+                var matchingMethod = TaskContext.Instance().Config.PathingConditionConfig.MapMatchingMethod;
+                var currMapImageAvatarPos = MapManager.GetMap(MapTypes.Teyvat, matchingMethod).GetMiniMapPosition(miniMapMat);
                 if (currMapImageAvatarPos.IsEmpty())
                 {
                     Debug.WriteLine("识别小地图位置失败");
@@ -248,7 +247,7 @@ public class AutoTrackPathTask
                 var moveAngle = (int)(nextAngle - angle);
                 moveAngle = (int)(moveAngle * 1d / angleOffsetUnit * CharMovingUnit);
                 Debug.WriteLine($"旋转到目标角度：{nextAngle}，鼠标平移{moveAngle}单位");
-                Simulation.SendInput.Mouse.MoveMouseBy(moveAngle, 0);
+                InputHub.Foreground.Mouse.MoveMouseBy(moveAngle, 0);
                 Sleep(100);
 
                 miniMapMat = GetMiniMapMat(ra);
@@ -318,12 +317,12 @@ public class AutoTrackPathTask
     public int GetOffsetAngle()
     {
         var angle1 = GetCharacterOrientationAngle();
-        Simulation.SendInput.Mouse.MoveMouseBy(CharMovingUnit, 0);
+        InputHub.Foreground.Mouse.MoveMouseBy(CharMovingUnit, 0);
         Sleep(500);
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
+        InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
         Sleep(100);
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
-        // Simulation.SendInput.Keyboard.KeyDown(User32.VK.VK_W).Sleep(100).KeyUp(User32.VK.VK_W);
+        InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+        // InputHub.Foreground.Keyboard.KeyDown(User32.VK.VK_W).Sleep(100).KeyUp(User32.VK.VK_W);
         Sleep(1000);
         var angle2 = GetCharacterOrientationAngle();
         var angleOffset = angle2 - angle1;
@@ -333,7 +332,7 @@ public class AutoTrackPathTask
 
     public Mat? GetMiniMapMat(ImageRegion ra)
     {
-        var paimon = ra.Find(ElementAssets.Instance.PaimonMenuRo);
+        var paimon = ra.Find(ElementRecognition.Get("PaimonMenu", ra));
         if (paimon.IsExist())
         {
             return new Mat(ra.SrcMat, new Rect(paimon.X + 24, paimon.Y - 15, 210, 210));

@@ -1,18 +1,20 @@
-﻿using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.Core.Input;
+using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.GameTask.AutoPathing;
 using BetterGenshinImpact.GameTask.AutoPathing.Model;
-using BetterGenshinImpact.GameTask.AutoSkip.Assets;
 using BetterGenshinImpact.GameTask.AutoSkip;
 using BetterGenshinImpact.GameTask.Common.BgiVision;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Threading;
 using System.Threading.Tasks;
-using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.GameTask.AutoPick.Assets;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using Vanara.PInvoke;
 using static BetterGenshinImpact.GameTask.Common.TaskControl;
+using BetterGenshinImpact.GameTask.I18n;
+using BetterGenshinImpact.Helpers;
+using System.Globalization;
 
 namespace BetterGenshinImpact.GameTask.Common.Job;
 
@@ -24,7 +26,18 @@ public class GoToAdventurersGuildTask
 
     private readonly ChooseTalkOptionTask _chooseTalkOptionTask = new();
 
-    public async Task Start(string country, CancellationToken ct, string? dailyRewardPartyName = null)
+    private readonly string dailyLocalizedString;
+    private readonly string catherineLocalizedString;
+    private readonly string expeditionLocalizedString;
+
+    public GoToAdventurersGuildTask()
+    {
+        this.dailyLocalizedString = GameTextService.Instance.Get(GameTextKeys.Guild.Daily);
+        this.catherineLocalizedString = GameTextService.Instance.Get(GameTextKeys.Guild.Katheryne);
+        this.expeditionLocalizedString = GameTextService.Instance.Get(GameTextKeys.Guild.Expedition);
+    }
+
+    public async Task Start(string country, CancellationToken ct, string? dailyRewardPartyName = null ,bool onlyDoOnce = false)
     {
         Logger.LogInformation("→ {Name} 开始", Name);
         for (int i = 0; i < _retryTimes; i++)
@@ -36,9 +49,12 @@ public class GoToAdventurersGuildTask
                 {
                     await new SwitchPartyTask().Start(dailyRewardPartyName, ct);
                 }
-                
-                // F1领取奖励
-                await new ClaimEncounterPointsRewardsTask().Start(ct);
+
+                if (!onlyDoOnce)
+                {
+                    // F1领取奖励
+                    await new ClaimEncounterPointsRewardsTask().Start(ct);
+                }
 
                 await DoOnce(country, ct);
                 break;
@@ -68,21 +84,29 @@ public class GoToAdventurersGuildTask
         await GoToAdventurersGuild(country, ct);
 
         // 每日
-        var res = await _chooseTalkOptionTask.SingleSelectText("每日", ct, 10, true);
+        var res = await _chooseTalkOptionTask.SingleSelectText(this.dailyLocalizedString, ct, 10, true);
         if (res == TalkOptionRes.FoundAndClick)
         {
             Logger.LogInformation("▶ {Text}", "领取『每日委托』奖励！");
-            await Delay(500, ct);
+            await Delay(800, ct);
+            
+            // 6.2 每日提示确认
+            using var ra1 = CaptureToRectArea();
+            if (Bv.ClickBlackConfirmButton(ra1))
+            {
+                Logger.LogInformation("存在提示并确认");
+            }
+            
             await _chooseTalkOptionTask.SelectLastOptionUntilEnd(ct, null, 3); // 点几下
-            await Bv.WaitUntilFound(ElementAssets.Instance.PaimonMenuRo, ct);
+            await Bv.WaitUntilFound(ElementRecognition.Get("PaimonMenu"), ct);
             await Delay(500, ct);
-            TaskContext.Instance().PostMessageSimulator.KeyPress(User32.VK.VK_ESCAPE);
+            InputHub.Background.Keyboard.KeyPress(User32.VK.VK_ESCAPE);
             await new ReturnMainUiTask().Start(ct);
 
             // 结束后重新打开
             await Delay(1200, ct);
-            var ra = CaptureToRectArea();
-            if (!Bv.FindFAndPress(ra, "凯瑟琳"))
+            using var ra = CaptureToRectArea();
+            if (!Bv.FindFAndPress(ra, text: this.catherineLocalizedString))
             {
                 throw new Exception("未找与凯瑟琳对话交互按钮");
             }
@@ -97,11 +121,11 @@ public class GoToAdventurersGuildTask
         }
 
         // 探索
-        res = await _chooseTalkOptionTask.SingleSelectText("探索", ct, 10, true);
+        res = await _chooseTalkOptionTask.SingleSelectText(this.expeditionLocalizedString, ct, 10, true);
         if (res == TalkOptionRes.FoundAndClick)
         {
             await Delay(500, ct);
-            new OneKeyExpeditionTask().Run(AutoSkipAssets.Instance);
+            new OneKeyExpeditionTask().Run();
         }
         else if (res == TalkOptionRes.FoundButNotOrange)
         {
@@ -113,7 +137,8 @@ public class GoToAdventurersGuildTask
         }
 
         // 如果最后还在对话界面，选择最后一个选项退出
-        if (Bv.IsInTalkUi(CaptureToRectArea()))
+        using var talkUiCapture = CaptureToRectArea();
+        if (Bv.IsInTalkUi(talkUiCapture))
         {
             await _chooseTalkOptionTask.SelectLastOptionUntilEnd(ct);
             Logger.LogInformation("退出当前对话");
@@ -129,6 +154,10 @@ public class GoToAdventurersGuildTask
     public async Task GoToAdventurersGuild(string country, CancellationToken ct)
     {
         var task = PathingTask.BuildFromFilePath(Global.Absolute(@$"GameTask\Common\Element\Assets\Json\冒险家协会_{country}.json"));
+        if (task == null)
+        {
+            throw new Exception("地图追踪文件加载失败");
+        }
         var pathingTask = new PathExecutor(ct)
         {
             PartyConfig = new PathingPartyConfig
@@ -136,7 +165,7 @@ public class GoToAdventurersGuildTask
                 Enabled = true,
                 AutoSkipEnabled = true
             },
-            EndAction = region => Bv.FindFAndPress(region, "凯瑟琳")
+            EndAction = region => Bv.FindFAndPress(region, text: this.catherineLocalizedString)
         };
         await pathingTask.Pathing(task);
 
@@ -148,7 +177,7 @@ public class GoToAdventurersGuildTask
             using var ra = CaptureToRectArea();
             if (!Bv.IsInTalkUi(ra))
             {
-                Simulation.SendInput.Keyboard.KeyPress(AutoPickAssets.Instance.PickVk);
+                InputHub.Foreground.Keyboard.KeyPress(AutoPickAssets.Get(ra, TaskContext.Instance().Config.AutoPickConfig.PickKey).PickVk);
                 await Delay(500, ct);
 
                 if (i == retryTalkTimes - 1)

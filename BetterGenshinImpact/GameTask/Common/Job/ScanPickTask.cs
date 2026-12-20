@@ -1,12 +1,14 @@
-﻿using System;
+using BetterGenshinImpact.Core.Input;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BetterGenshinImpact.Core.Recognition.ONNX;
-using BetterGenshinImpact.Core.Simulator;
 using BetterGenshinImpact.Core.Simulator.Extensions;
 using BetterGenshinImpact.GameTask.Model.Area;
-using BetterGenshinImpact.View.Drawable;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using Vanara.PInvoke;
@@ -20,16 +22,15 @@ namespace BetterGenshinImpact.GameTask.Common.Job;
 /// </summary>
 public class ScanPickTask
 {
-    private readonly BgiYoloV8Predictor _predictor = BgiYoloV8PredictorFactory.GetPredictor(@"Assets\Model\World\bgi_world.onnx");
     private readonly double _dpi = TaskContext.Instance().DpiScale;
     private readonly RECT _realCaptureRect = TaskContext.Instance().SystemInfo.CaptureAreaRect;
 
 
-    public async Task Start(CancellationToken ct)
+    public async Task Start(CancellationToken ct, int? seconds = null)
     {
         try
         {
-            await DoOnce(ct);
+            await DoOnce(ct, seconds);
         }
         catch (Exception e)
         {
@@ -38,116 +39,138 @@ public class ScanPickTask
         }
         finally
         {
-            VisionContext.Instance().DrawContent.ClearAll();
+            TaskContext.Instance().Runtime?.MaskWindowDrawingBoard.ClearAll();
         }
     }
 
-    public async Task DoOnce(CancellationToken ct)
+    public async Task DoOnce(CancellationToken ct, int? seconds = null)
     {
-        var forwardTimes = TaskContext.Instance().Config.AutoFightConfig.PickDropsConfig.ForwardTimes;
-        for (int n = 0; n < forwardTimes; n++) // 直走次数
+        // 每次扫描独立持有模型，结束或取消时释放，允许同一任务实例再次扫描。
+        using var predictor = App.ServiceProvider.GetRequiredService<BgiOnnxFactory>().CreateYoloPredictor(BgiOnnxModel.BgiWorld);
+        var sec = seconds ?? TaskContext.Instance().Config.AutoFightConfig.PickDropsAfterFightSeconds;
+        Stopwatch timeoutStopwatch = Stopwatch.StartNew();
+        TimeSpan finishTime = TimeSpan.FromSeconds(sec);
+
+        InputHub.Foreground.SimulateAction(GIActions.Drop);
+        await ResetCamera(ct);
+
+        while (!ct.IsCancellationRequested && timeoutStopwatch.Elapsed < finishTime)
         {
-            Simulation.SendInput.SimulateAction(GIActions.Drop);//取消爬墙状态
-            await ResetCamera(ct);
-            var hasDrops = false;
-
-            // 旋转视角
-            var step = 300 * _dpi; // TODO:把300换成一个更加普适的值
-            step = n % 2 == 0 ? step : -step;
-            for (var i = 0; i < 20; i++)
+            var (hasItems, pickItems) = DetectPickableItems(predictor);
+            // Logger.LogInformation("存在可拾取物品: {0}", hasItems);
+            if (!hasItems)
             {
-                var ra = CaptureToRectArea();
-                var resultDic = _predictor.Detect(ra);
-                // 过滤出可拾取物品
-                var pickItems = resultDic.Where(x => x.Key is "drops" or "ore")
-                    .SelectMany(x => x.Value).ToList();
-
-
-                if (pickItems.Count > 0)
+                InputHub.ReleaseAll();
+                await ResetCamera(ct);
+                for (var i = 0; i < 10 && timeoutStopwatch.Elapsed < finishTime; i++)
                 {
-                    hasDrops = true;
-                    await MoveTowardsFirstDrop(ct, 300 * _dpi);
-                    break;
+                    InputHub.Foreground.Mouse.MoveMouseBy(400, 0);
+                    if (i > 5) //前期不考虑移动扫描
+                        await WalkByDirection(ct, GIActions.MoveForward, 100);
+                    InputHub.Foreground.SimulateAction(GIActions.Drop);
+                    await Delay(300, ct);
+                    (hasItems, pickItems) = DetectPickableItems(predictor);
+                    if (hasItems) break;
                 }
-
-                Simulation.SendInput.Mouse.MoveMouseBy((int)step, 0);
-                await Delay(100, ct);
             }
 
-            if (!hasDrops)
+            // 一整圈都没有发现物品时，不要提前结束扫描，继续按配置时长扫描
+            if (!hasItems)
             {
-                break;
+                continue;
             }
-        }
 
+            // 扫圈中命中物品时相机已转到物品方向，保持当前视角直接移动；
+            // 检测坐标只在当前视角下有效，回正相机会让物品移出视野、坐标失效
+
+            // Assume 1080p resolution
+            // approximate dist=(x-960)**2+14*(y-888.88)**2
+
+            pickItems = pickItems.OrderBy(rect => Math.Pow(rect.X - 960, 2) +
+                14 * Math.Pow(rect.Bottom - 888.88, 2)).ToList();
+            var toPickItem = pickItems[0];
+            Logger.LogDebug("Fetching: {0}", toPickItem);
+            Logger.LogDebug("Using coord: {0} {1}", toPickItem.X, toPickItem.Bottom);
+            MoveTowardsItem(toPickItem);
+
+            await Delay(200, ct);
+            InputHub.Foreground.SimulateAction(GIActions.Drop);
+        }
+        Logger.LogInformation("超时或视野内没有可拾取物品，结束扫描");
+        InputHub.ReleaseAll();
+        InputHub.Foreground.SimulateAction(GIActions.Drop);
     }
 
-    private static async Task WalkForward(CancellationToken ct, int ms = 1000)
+    /// <summary>
+    /// Moves the character towards the specified item by controlling movement keys
+    /// </summary>
+    /// <param name="toPickItem">The item to move towards</param>
+    private static void MoveTowardsItem(Rect toPickItem)
     {
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
+        // 需要避免两个对向的键同时按下
+        // 左右转向不再受物品底边 y 坐标限制：无论远近都按物品中心相对屏幕中心（960）的横向偏移转向，
+        // 避免远处斜向掉落物只能直行靠近、无法拾取的问题
+        var itemCenterX = toPickItem.X + toPickItem.Width / 2.0;
+        if (itemCenterX < 880)
+        {
+            InputHub.Foreground.SimulateAction(GIActions.MoveRight, KeyType.KeyUp);
+            InputHub.Foreground.SimulateAction(GIActions.MoveLeft, KeyType.KeyDown);
+        }
+        else if (itemCenterX > 1040)
+        {
+            InputHub.Foreground.SimulateAction(GIActions.MoveLeft, KeyType.KeyUp);
+            InputHub.Foreground.SimulateAction(GIActions.MoveRight, KeyType.KeyDown);
+        }
+        else
+        {
+            InputHub.Foreground.SimulateAction(GIActions.MoveLeft, KeyType.KeyUp);
+            InputHub.Foreground.SimulateAction(GIActions.MoveRight, KeyType.KeyUp);
+        }
+
+        if (toPickItem.Bottom < 770)
+        {
+            InputHub.Foreground.SimulateAction(GIActions.MoveBackward, KeyType.KeyUp);
+            InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
+        }
+        else if (toPickItem.Bottom > 900)
+        {
+            InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+            InputHub.Foreground.SimulateAction(GIActions.MoveBackward, KeyType.KeyDown);
+        }
+        else
+        {
+            InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+            InputHub.Foreground.SimulateAction(GIActions.MoveBackward, KeyType.KeyUp);
+        }
+    }
+
+    /// <summary>
+    /// Detects pickable items in the current view
+    /// </summary>
+    /// <returns>A tuple containing whether items were found and the list of pickable items</returns>
+    private (bool hasItems, List<Rect> pickItems) DetectPickableItems(BgiYoloPredictor predictor)
+    {
+        using var ra = CaptureToRectArea();
+        var resultDic = predictor.Detect(ra);
+        // 过滤出可拾取物品
+        var pickItems = resultDic.Where(x => x.Key is "drops" or "ore")
+            .SelectMany(x => x.Value).ToList();
+        return (pickItems.Count > 0, pickItems);
+    }
+
+    private static async Task WalkByDirection(CancellationToken ct, GIActions act, int ms = 1000)
+    {
+        InputHub.Foreground.SimulateAction(act, KeyType.KeyDown);
         await Delay(ms, ct);
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
-    }
-
-    private async Task MoveTowardsFirstDrop(CancellationToken ct, double step)
-    {
-        //通过每次缩小之前的步长来定位，可能有一定开销
-        var decayFactor = TaskContext.Instance().Config.AutoFightConfig.PickDropsConfig.DecayFactor;
-        var calibrationTimes = TaskContext.Instance().Config.AutoFightConfig.PickDropsConfig.CalibrationTimes;
-
-        var found = false;
-        for (var i = 0; i < calibrationTimes; i++)
-        {
-            var ra = CaptureToRectArea();
-            var resultDic = _predictor.Detect(ra);
-            var pickItems = resultDic.Where(x => x.Key is "drops" or "ore")
-                .SelectMany(x => x.Value).ToList();
-            if (pickItems.Count > 0)
-            {
-                step *= decayFactor;
-                found = true;
-                //只关心横坐标
-                var centerX = (pickItems.First().Left + pickItems.First().Right) / 2;
-                var dx = centerX - ra.Width / 2;
-                if (dx > 0)
-                    Simulation.SendInput.Mouse.MoveMouseBy((int)step, 0);
-                else if (dx < 0)
-                    Simulation.SendInput.Mouse.MoveMouseBy(-(int)step, 0);
-                await Delay(100, ct);
-            }
-            else
-            {
-                //也许已经对准，被人物挡住
-                break;
-            }
-        }
-        if (found) //仅在找到物品时前进（在误判进入该函数时避免远离原地）
-        {
-            Logger.LogInformation("前进采集");
-            var forwardms = TaskContext.Instance().Config.AutoFightConfig.PickDropsConfig.ForwardSeconds * 1000;
-            if (forwardms == 0)
-                forwardms = new Random().Next(1000, 3000);
-
-            await WalkForward(ct, forwardms);
-        }
-    }
-
-    private void MoveCursorTo(Rect item, ImageRegion ra)
-    {
-        var centerX = (item.Left + item.Right) / 2;
-        var centerY = (item.Top + item.Bottom) / 2;
-        var dx = centerX - ra.Width / 2;
-        var dy = centerY - ra.Height / 2;
-        var r = _realCaptureRect.Width * 1.0 / ra.Width; // 缩放比例
-        Simulation.SendInput.Mouse.MoveMouseBy((int)(dx * r * _dpi), (int)(dy * r * _dpi));
+        InputHub.Foreground.SimulateAction(act, KeyType.KeyUp);
     }
 
     // 回正 并下移视角
     private async Task ResetCamera(CancellationToken ct)
     {
-        Simulation.SendInput.Keyboard.Mouse.MiddleButtonClick();
+        InputHub.Foreground.Mouse.MiddleButtonClick();
         await Delay(500, ct);
-        Simulation.SendInput.Keyboard.Mouse.MoveMouseBy(0, (int)(500 * _dpi));
+        InputHub.Foreground.Mouse.MoveMouseBy(0, (int)(500 * _dpi));
         await Delay(100, ct);
     }
 }

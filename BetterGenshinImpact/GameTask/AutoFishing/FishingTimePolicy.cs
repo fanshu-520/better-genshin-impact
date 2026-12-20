@@ -1,7 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.ComponentModel;
-using System.Text;
+﻿using System.ComponentModel;
 
 namespace BetterGenshinImpact.GameTask.AutoFishing
 {
@@ -12,6 +9,8 @@ namespace BetterGenshinImpact.GameTask.AutoFishing
         [Description("白天")]
         Daytime,
         [Description("夜晚")]
-        Nighttime
+        Nighttime,
+        [Description("不调")]
+        DontChange
     }
 }

@@ -1,65 +1,134 @@
-﻿using BetterGenshinImpact.Core.Config;
+using System;
+using System.Collections.Generic;
+using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.GameTask.AutoPick;
 using BetterGenshinImpact.GameTask.AutoSkip.Assets;
+using BetterGenshinImpact.GameTask.AutoSkip.Audio;
+using BetterGenshinImpact.GameTask.AutoSkip.Model;
+using BetterGenshinImpact.GameTask.AutoSkip;
 using BetterGenshinImpact.Service.Interface;
 using BetterGenshinImpact.View.Pages;
 using BetterGenshinImpact.View.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using System.Collections.Generic;
-using System.Diagnostics;
-using BetterGenshinImpact.GameTask.AutoSkip.Model;
+using System.Linq;
+using System.Windows;
+using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.Common;
+using BetterGenshinImpact.GameTask.SkillCd;
+using Microsoft.Extensions.Logging;
 using Wpf.Ui;
-using Wpf.Ui.Controls;
 
 namespace BetterGenshinImpact.ViewModel.Pages;
 
-public partial class TriggerSettingsPageViewModel : ObservableObject, INavigationAware, IViewModel
+public partial class TriggerSettingsPageViewModel : ViewModel
 {
-    [ObservableProperty]
-    private string[] _clickChatOptionNames = ["优先选择第一个选项", "随机选择选项", "优先选择最后一个选项", "不选择选项"];
+    [ObservableProperty] private string[] _clickChatOptionNames = ["优先选择第一个选项", "随机选择选项", "优先选择最后一个选项", "不选择选项"];
 
-    [ObservableProperty]
-    private string[] _selectChatOptionTypeNames = [SelectChatOptionTypes.UseMouse, SelectChatOptionTypes.UseInteractionKey];
+    [ObservableProperty] private string[] _selectChatOptionTypeNames = [SelectChatOptionTypes.UseMouse, SelectChatOptionTypes.UseInteractionKey];
 
-    [ObservableProperty]
-    private string[] _pickOcrEngineNames = [PickOcrEngineEnum.Paddle.ToString(), PickOcrEngineEnum.Yap.ToString()];
+    [ObservableProperty] private string[] _pickOcrEngineNames = [PickOcrEngineEnum.Paddle.ToString(), PickOcrEngineEnum.Yap.ToString()];
 
-    [ObservableProperty]
-    private string[] _defaultPickButtonNames = ["F", "E"];
+    [ObservableProperty] private bool _isBlacklistAutoPickMode;
+
+    [ObservableProperty] private bool _isWhitelistAutoPickMode;
+
+    [ObservableProperty] private List<string> _pickButtonNames;
+
+    [ObservableProperty] private Dictionary<string, string> _pictureInPictureSourceTypeDict =
+        new()
+        {
+            { nameof(PictureSourceType.CaptureLoop), "60帧模式" },
+            { nameof(PictureSourceType.TriggerDispatcher), "截图器供图" }
+        };
 
     public AllConfig Config { get; set; }
 
+    public DialogueOptionVoiceDiagnosticState VoiceDiagnosticState { get; }
+
     private readonly INavigationService _navigationService;
 
-    [ObservableProperty]
-    private List<string> _hangoutBranches;
+    [ObservableProperty] private List<string> _hangoutCharacters;
 
-    public TriggerSettingsPageViewModel(IConfigService configService, INavigationService navigationService)
+    [ObservableProperty] private List<string> _hangoutEndings = [];
+
+    [ObservableProperty] private string? _hangoutCharacter;
+
+    public TriggerSettingsPageViewModel(
+        IConfigService configService,
+        INavigationService navigationService,
+        DialogueOptionVoiceDiagnosticState voiceDiagnosticState)
     {
         Config = configService.Get();
+        VoiceDiagnosticState = voiceDiagnosticState;
         _navigationService = navigationService;
-        _hangoutBranches = HangoutConfig.Instance.HangoutOptionsTitleList;
+        _hangoutCharacters = HangoutConfig.Instance.HangoutCharacters;
+        _hangoutCharacter = Config.AutoSkipConfig.AutoHangoutCharacterChoose;
+        UpdateHangoutEndings();
+        UpdateAutoPickModeVisibility();
+
+        _pickButtonNames = new List<string> { "F", "E", "G" };
+        if (!string.IsNullOrEmpty(Config.AutoPickConfig.PickKey)
+            && Config.AutoPickConfig.PickKey.Length == 1
+            && char.IsUpper(Config.AutoPickConfig.PickKey[0])
+            && !_pickButtonNames.Contains(Config.AutoPickConfig.PickKey))
+        {
+            _pickButtonNames.Add(Config.AutoPickConfig.PickKey);
+        }
     }
 
-    public void OnNavigatedTo()
+    partial void OnHangoutCharacterChanged(string? value)
     {
+        Config.AutoSkipConfig.AutoHangoutCharacterChoose = value ?? string.Empty;
+        UpdateHangoutEndings();
     }
 
-    public void OnNavigatedFrom()
+    private void UpdateHangoutEndings()
     {
+        var character = Config.AutoSkipConfig.AutoHangoutCharacterChoose;
+        HangoutEndings = !string.IsNullOrEmpty(character)
+                         && HangoutConfig.Instance.HangoutEndings.TryGetValue(character, out var endings)
+            ? endings
+            : [];
+
+        if (!HangoutEndings.Contains(Config.AutoSkipConfig.AutoHangoutEndChoose))
+        {
+            Config.AutoSkipConfig.AutoHangoutEndChoose = HangoutEndings.Count > 0 ? HangoutEndings[0] : string.Empty;
+        }
     }
 
     [RelayCommand]
-    private void OnEditBlacklist()
+    private void OnOpenBlacklistModeConfig()
     {
-        JsonMonoDialog.Show(@"User\pick_black_lists.json");
+        var window = new AutoPickBlacklistConfigWindow(Config.AutoPickConfig)
+        {
+            Owner = Application.Current.MainWindow
+        };
+        window.ShowDialog();
     }
 
     [RelayCommand]
-    private void OnEditWhitelist()
+    private void OnOpenWhitelistModeConfig()
     {
-        JsonMonoDialog.Show(@"User\pick_white_lists.json");
+        var window = new AutoPickWhitelistConfigWindow(Config.AutoPickConfig)
+        {
+            Owner = Application.Current.MainWindow
+        };
+        window.ShowDialog();
+    }
+
+    [RelayCommand]
+    private void OnAutoPickModeChanged(AutoPickMode mode)
+    {
+        // 拾取模式是名单缓存键的一部分，自动拾取下一次拾取时按新模式重读名单
+        Config.AutoPickConfig.Mode = mode;
+        UpdateAutoPickModeVisibility();
+    }
+
+    private void UpdateAutoPickModeVisibility()
+    {
+        IsBlacklistAutoPickMode = Config.AutoPickConfig.Mode == AutoPickMode.Blacklist;
+        IsWhitelistAutoPickMode = Config.AutoPickConfig.Mode == AutoPickMode.Whitelist;
     }
 
     // [RelayCommand]
@@ -71,9 +140,40 @@ public partial class TriggerSettingsPageViewModel : ObservableObject, INavigatio
     // }
 
     [RelayCommand]
-    public void OnGoToQGroupUrl()
+    private void OnRemoveSkillCdRule(SkillCdRule rule)
     {
-        Process.Start(new ProcessStartInfo("http://qm.qq.com/cgi-bin/qm/qr?_wv=1027&k=mL1O7atys6Prlu5LBVqmDlfOrzyPMLN4&authKey=jSI2WuZyUjmpIUIAsBAf5g0r5QeSu9K6Un%2BRuSsQ8fQGYwGYwRVioFfJyYnQqvbf&noverify=0&group_code=863012276") { UseShellExecute = true });
+        if (TemporarySkillCdCollection != null && rule != null)
+        {
+            TemporarySkillCdCollection.Remove(rule);
+        }
+    }
+
+    [ObservableProperty]
+    private System.Collections.ObjectModel.ObservableCollection<SkillCdRule> _temporarySkillCdCollection;
+
+    [RelayCommand]
+    private void OnEditSkillCdConfig()
+    {
+        var configList = Config.SkillCdConfig.CustomCdList;
+        
+        var window = new SkillCdConfigWindow(configList)
+        {
+            Owner = Application.Current.MainWindow
+        };
+        
+        window.Closed += (s, e) => 
+        {
+            // 技能 CD 每次都实时读取 CustomCdList，不需要刷新触发器
+            Config.SkillCdConfig.CustomCdList = window.GetValidRules();
+        };
+
+        window.ShowDialog();
+    }
+
+    [RelayCommand]
+    private void ToggleVoiceDiagnosticRecording()
+    {
+        VoiceDiagnosticState.ToggleRecording();
     }
 
     [RelayCommand]

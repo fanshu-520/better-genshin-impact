@@ -1,9 +1,11 @@
-﻿using BetterGenshinImpact.Core.Recognition.OpenCv;
+using BetterGenshinImpact.Core.Recognition.OpenCv;
 using BetterGenshinImpact.Helpers.Extensions;
 using OpenCvSharp;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
+using Size = OpenCvSharp.Size;
 
 namespace BetterGenshinImpact.Core.Recognition;
 
@@ -17,10 +19,32 @@ public class RecognitionObject
 
     /// <summary>
     ///     感兴趣的区域
+    /// 直接指定区域进行搜索，当这个值存在时
     /// </summary>
     public Rect RegionOfInterest { get; set; }
 
+    /// <summary>
+    /// 识别对象名称，可以为空
+    /// </summary>
     public string? Name { get; set; }
+
+    /// <summary>
+    /// 模板图或者识别区域所在捕获区域的画布大小，比如 1920 x 1080、3840 x 2160 等。对应模板图的截取来源图像大小
+    /// </summary>
+    public Size? ReferenceImageSize { get; set; }
+
+    /// <summary>
+    /// 模板图或者识别区域在截取来源图像的位置和大小信息。
+    /// 在识别时，输入图大于 SourceRect
+    /// 模板匹配时 ReferenceBoundingBox.Width = TemplateImageMat.Width && ReferenceBoundingBox.Height = TemplateImageMat.Height，类似于bbox
+    /// </summary>
+    public Rect? ReferenceBoundingBox { get; set; }
+
+    /// <summary>
+    /// 查找位置的时候，相关参数，不指定会用默认的机制进行查找
+    /// </summary>
+    public SearchOptions? SearchOptions { get; set; }
+
 
     #region 模板匹配
 
@@ -80,6 +104,16 @@ public class RecognitionObject
     /// </summary>
     public int MaxMatchCount { get; set; } = -1;
 
+    /// <summary>
+    /// 是否启用二值化后模板匹配
+    /// </summary>
+    public bool UseBinaryMatch { get; set; } = false;
+
+    /// <summary>
+    /// 二值化阈值，默认 128
+    /// </summary>
+    public int BinaryThreshold { get; set; } = 128;
+    
     public RecognitionObject InitTemplate()
     {
         if (TemplateImageMat != null && TemplateImageGreyMat == null)
@@ -90,6 +124,44 @@ public class RecognitionObject
 
         if (UseMask && TemplateImageMat != null && MaskMat == null) MaskMat = OpenCvCommonHelper.CreateMask(TemplateImageMat, MaskColor.ToScalar());
         return this;
+    }
+
+    
+    public static RecognitionObject TemplateMatch(Mat mat)
+    {
+        var ro = new RecognitionObject
+        {
+            RecognitionType = RecognitionTypes.TemplateMatch,
+            TemplateImageMat = mat,
+            UseMask = false, 
+        };
+        
+        return ro.InitTemplate();
+    }
+
+    public static RecognitionObject TemplateMatch(Mat mat, bool useMask, Color maskColor = default)
+    {
+        var ro = new RecognitionObject
+        {
+            RecognitionType = RecognitionTypes.TemplateMatch,
+            TemplateImageMat = mat,
+            UseMask = useMask,
+            MaskColor = maskColor == default? Color.FromArgb(0, 255, 0) : maskColor
+        };
+        
+        return ro.InitTemplate();
+    }
+    
+    public static RecognitionObject TemplateMatch(Mat mat, double x, double y, double w, double h)
+    {
+        var ro = new RecognitionObject
+        {
+            RecognitionType = RecognitionTypes.TemplateMatch,
+            TemplateImageMat = mat,
+            RegionOfInterest = new Rect((int)Math.Round(x), (int)Math.Round(y), (int)Math.Round(w), (int)Math.Round(h))
+        };
+        
+        return ro.InitTemplate();
     }
 
     #endregion 模板匹配
@@ -126,30 +198,45 @@ public class RecognitionObject
     public Dictionary<string, string[]> ReplaceDictionary { get; set; } = [];
 
     /// <summary>
-    ///     包含匹配
+    ///     包含匹配 （用于单个确认是否存在）
     ///     多个值全匹配的情况下才算成功
     ///     复杂情况请用下面的正则匹配
     /// </summary>
     public List<string> AllContainMatchText { get; set; } = [];
 
     /// <summary>
-    ///     包含匹配
+    ///     包含匹配（用于单个确认是否存在）
     ///     一个值匹配就算成功
     /// </summary>
     public List<string> OneContainMatchText { get; set; } = [];
 
     /// <summary>
-    ///     正则匹配
+    ///     正则匹配（用于单个确认是否存在）
     ///     多个值全匹配的情况下才算成功
     /// </summary>
     public List<string> RegexMatchText { get; set; } = [];
-
+    
+    /// <summary>
+    /// 用于多个OCR结果的匹配
+    /// </summary>
+    public string Text { get; set; } = string.Empty;
+    
     public static RecognitionObject Ocr(double x, double y, double w, double h)
     {
         return new RecognitionObject
         {
             RecognitionType = RecognitionTypes.Ocr,
             RegionOfInterest = new Rect((int)Math.Round(x), (int)Math.Round(y), (int)Math.Round(w), (int)Math.Round(h))
+        };
+    }
+    
+    public static RecognitionObject OcrMatch(double x, double y, double w, double h, params string[] matchTexts)
+    {
+        return new RecognitionObject
+        {
+            RecognitionType = RecognitionTypes.OcrMatch,
+            RegionOfInterest = new Rect((int)Math.Round(x), (int)Math.Round(y), (int)Math.Round(w), (int)Math.Round(h)),
+            OneContainMatchText = matchTexts?.ToList() ?? []
         };
     }
 
@@ -168,4 +255,60 @@ public class RecognitionObject
     };
 
     #endregion OCR文字识别
+    
+    
+    
+    /// <summary>
+    /// 克隆当前 RecognitionObject 实例
+    /// </summary>
+    /// <returns>克隆的 RecognitionObject 实例</returns>
+    public RecognitionObject Clone()
+    {
+        var cloned = new RecognitionObject
+        {
+            RecognitionType = this.RecognitionType,
+            RegionOfInterest = this.RegionOfInterest,
+            Name = this.Name,
+            ReferenceImageSize = this.ReferenceImageSize,
+            ReferenceBoundingBox = this.ReferenceBoundingBox,
+            SearchOptions = this.SearchOptions == null
+                ? null
+                : new SearchOptions
+                {
+                    AnchorMode = this.SearchOptions.AnchorMode,
+                    ReferenceSearchBox = this.SearchOptions.ReferenceSearchBox,
+                    ExpandSize = this.SearchOptions.ExpandSize,
+                    ExpandPercent = this.SearchOptions.ExpandPercent
+                },
+            
+            // 模板匹配相关属性
+            TemplateImageMat = this.TemplateImageMat, // 注意：Mat 是引用类型，克隆后仍然指向同一内存
+            TemplateImageGreyMat = this.TemplateImageGreyMat, // 注意：Mat 是引用类型，克隆后仍然指向同一内存
+            Threshold = this.Threshold,
+            Use3Channels = this.Use3Channels,
+            TemplateMatchMode = this.TemplateMatchMode,
+            UseMask = this.UseMask,
+            MaskColor = this.MaskColor,
+            MaskMat = this.MaskMat, // 注意：Mat 是引用类型，克隆后仍然指向同一内存
+            DrawOnWindow = this.DrawOnWindow,
+            DrawOnWindowPen = new Pen(this.DrawOnWindowPen.Color, this.DrawOnWindowPen.Width),
+            MaxMatchCount = this.MaxMatchCount,
+            
+            // 颜色匹配相关属性
+            ColorConversionCode = this.ColorConversionCode,
+            LowerColor = this.LowerColor,
+            UpperColor = this.UpperColor,
+            MatchCount = this.MatchCount,
+            
+            // OCR相关属性
+            OcrEngine = this.OcrEngine,
+            ReplaceDictionary = this.ReplaceDictionary,  // 不克隆字典，因为字典通常是不可变的
+            AllContainMatchText = this.AllContainMatchText, // 不克隆
+            OneContainMatchText = this.OneContainMatchText, // 不克隆
+            RegexMatchText = this.RegexMatchText, // 不克隆
+            Text = this.Text
+        };
+        
+        return cloned;
+    }
 }

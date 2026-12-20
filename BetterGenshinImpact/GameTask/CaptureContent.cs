@@ -1,6 +1,7 @@
 ﻿using BetterGenshinImpact.GameTask.Model.Area;
 using System;
-using System.Drawing;
+using BetterGenshinImpact.GameTask.Common.BgiVision;
+using OpenCvSharp;
 
 namespace BetterGenshinImpact.GameTask;
 
@@ -11,22 +12,22 @@ namespace BetterGenshinImpact.GameTask;
 public class CaptureContent : IDisposable
 {
     public static readonly int MaxFrameIndexSecond = 60;
-    private Bitmap? SrcBitmap { get; }
     public int FrameIndex { get; }
     public double TimerInterval { get; }
 
     public int FrameRate => (int)(1000 / TimerInterval);
 
-    public ImageRegion CaptureRectArea { get; private set; }
+    public ImageRegion CaptureRectArea { get; }
+    
+    public GameUiCategory CurrentGameUiCategory;
 
-    public CaptureContent(Bitmap srcBitmap, int frameIndex, double interval)
+    public CaptureContent(Mat image, int frameIndex, double interval)
     {
-        SrcBitmap = srcBitmap;
         FrameIndex = frameIndex;
         TimerInterval = interval;
         var systemInfo = TaskContext.Instance().SystemInfo;
 
-        var gameCaptureRegion = systemInfo.DesktopRectArea.Derive(srcBitmap, systemInfo.CaptureAreaRect.X, systemInfo.CaptureAreaRect.Y);
+        var gameCaptureRegion = systemInfo.DesktopRectArea.Derive(image, systemInfo.CaptureAreaRect.X, systemInfo.CaptureAreaRect.Y);
         CaptureRectArea = gameCaptureRegion.DeriveTo1080P();
     }
 
@@ -42,6 +43,6 @@ public class CaptureContent : IDisposable
     public void Dispose()
     {
         CaptureRectArea.Dispose();
-        SrcBitmap?.Dispose();
+        GC.SuppressFinalize(this);
     }
 }

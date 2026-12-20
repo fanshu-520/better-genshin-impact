@@ -1,4 +1,4 @@
-﻿using BetterGenshinImpact.Core.Simulator;
+using BetterGenshinImpact.Core.Input;
 using BetterGenshinImpact.GameTask.AutoPathing.Model;
 using BetterGenshinImpact.GameTask.AutoPathing.Model.Enum;
 using BetterGenshinImpact.GameTask.Common.BgiVision;
@@ -34,14 +34,17 @@ public class TrapEscaper(CancellationToken ct)
     {
         var startTime = DateTime.UtcNow;
         bool left = false;
-        var screen = CaptureToRectArea();
-        var position = Navigation.GetPosition(screen);
+        OpenCvSharp.Point2f position;
+        using (var initialScreen = CaptureToRectArea())
+        {
+            position = Navigation.GetPosition(initialScreen, waypoint.MapName, waypoint.MapMatchMethod);
+        }
         LastActionTime = DateTime.UtcNow;
         var targetOrientation = Navigation.GetTargetOrientation(waypoint, position);
         await _rotateTask.WaitUntilRotatedTo(targetOrientation, 5);
 
         // 按下w，一直走
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
+        InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
         while (!ct.IsCancellationRequested)
         {
             var now = DateTime.UtcNow;
@@ -55,12 +58,12 @@ public class TrapEscaper(CancellationToken ct)
                 break;
             }
 
-            screen = CaptureToRectArea();
-            position = Navigation.GetPosition(screen);
+            using var screen = CaptureToRectArea();
+            position = Navigation.GetPosition(screen, waypoint.MapName, waypoint.MapMatchMethod);
 
             // 旋转视角
             /* 这里的角度增加了一个randomAngle角度，用来在原角度不适用的情况下修改角度以适应复杂环境
-               randomAngle会定期归零，不会任何程度上影响路径追踪的结果（指到达既设点位）
+               randomAngle会定期归零，不会任何程度上影响地图追踪的结果（指到达既设点位）
                randomAngle为类变量，会在需要修改角度的情况下进行更改，更改时会附带有重置计时器_lastActionTime的代码
                总体的自动避障逻辑为：
                0. 检测是否卡在障碍物上，如果是则执行大脱困
@@ -71,7 +74,7 @@ public class TrapEscaper(CancellationToken ct)
 
             //执行旋转
             await _rotateTask.WaitUntilRotatedTo(targetOrientation, 5);
-            Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
+            InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
             //
             //这里是随机角度的归零逻辑，在脱困执行一秒后将randomAngle设为0以将实际角度重置为正面向点位的角度
             //其实就是在一段时间内进行角度的修改以实现自动避障
@@ -92,12 +95,12 @@ public class TrapEscaper(CancellationToken ct)
                 waypoint.MoveMode != MoveModeEnum.Fly.Code)
                 if (Bv.GetMotionStatus(screen) == MotionStatus.Climb)
                 {
-                    Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
-                    Simulation.SendInput.SimulateAction(GIActions.Drop);
+                    InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+                    InputHub.Foreground.SimulateAction(GIActions.Drop);
                     Sleep(75);
-                    Simulation.SendInput.SimulateAction(GIActions.MoveBackward, KeyType.KeyDown);
+                    InputHub.Foreground.SimulateAction(GIActions.MoveBackward, KeyType.KeyDown);
                     Sleep(700);
-                    Simulation.SendInput.SimulateAction(GIActions.MoveBackward, KeyType.KeyUp);
+                    InputHub.Foreground.SimulateAction(GIActions.MoveBackward, KeyType.KeyUp);
 
                     LastActionTime = DateTime.UtcNow;
 
@@ -118,17 +121,17 @@ public class TrapEscaper(CancellationToken ct)
         }
 
         // 抬起w键
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+        InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
     }
 
     public async Task RotateAndMove()
     {
         IncreaseRandomAngle();
         // 脱离攀爬状态
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
-        Simulation.SendInput.SimulateAction(GIActions.Drop);
+        InputHub.Foreground.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+        InputHub.Foreground.SimulateAction(GIActions.Drop);
         await Delay(75, ct);
-        Simulation.SendInput.SimulateAction(GIActions.NormalAttack);
+        InputHub.Foreground.SimulateAction(GIActions.NormalAttack);
         await Delay(500, ct);
 
         TimeSpan timeSinceLastAction = DateTime.UtcNow - LastActionTime;
@@ -167,30 +170,30 @@ public class TrapEscaper(CancellationToken ct)
 
     private void MoveBackward(int delay)
     {
-        Simulation.SendInput.SimulateAction(GIActions.MoveBackward, KeyType.KeyDown);
+        InputHub.Foreground.SimulateAction(GIActions.MoveBackward, KeyType.KeyDown);
         Sleep(500);
-        Simulation.SendInput.SimulateAction(GIActions.Jump);
+        InputHub.Foreground.SimulateAction(GIActions.Jump);
         Sleep(delay);
-        Simulation.SendInput.SimulateAction(GIActions.MoveBackward, KeyType.KeyUp);
+        InputHub.Foreground.SimulateAction(GIActions.MoveBackward, KeyType.KeyUp);
     }
 
     private void MoveLeft(int delay)
     {
-        Simulation.SendInput.SimulateAction(GIActions.MoveLeft, KeyType.KeyDown);
+        InputHub.Foreground.SimulateAction(GIActions.MoveLeft, KeyType.KeyDown);
         Sleep(300);
-        Simulation.SendInput.SimulateAction(GIActions.Jump);
+        InputHub.Foreground.SimulateAction(GIActions.Jump);
         Sleep(delay);
-        Simulation.SendInput.SimulateAction(GIActions.MoveLeft, KeyType.KeyUp);
-        Simulation.SendInput.SimulateAction(GIActions.Drop);
+        InputHub.Foreground.SimulateAction(GIActions.MoveLeft, KeyType.KeyUp);
+        InputHub.Foreground.SimulateAction(GIActions.Drop);
     }
 
     private void MoveRight(int delay)
     {
-        Simulation.SendInput.SimulateAction(GIActions.MoveRight, KeyType.KeyDown);
+        InputHub.Foreground.SimulateAction(GIActions.MoveRight, KeyType.KeyDown);
         Sleep(300);
-        Simulation.SendInput.SimulateAction(GIActions.Jump);
+        InputHub.Foreground.SimulateAction(GIActions.Jump);
         Sleep(delay);
-        Simulation.SendInput.SimulateAction(GIActions.MoveRight, KeyType.KeyUp);
-        Simulation.SendInput.SimulateAction(GIActions.Drop);
+        InputHub.Foreground.SimulateAction(GIActions.MoveRight, KeyType.KeyUp);
+        InputHub.Foreground.SimulateAction(GIActions.Drop);
     }
 }

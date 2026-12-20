@@ -71,6 +71,24 @@ public partial class StringUtils
         return chineseString;
     }
 
+    /// <summary>
+    /// 将全角数字转换为半角数字
+    /// </summary>
+    /// <param name="text">需要转换的文本</param>
+    /// <returns>转换后的文本，全角数字被替换为半角数字</returns>
+    public static string ConvertFullWidthNumToHalfWidth(string text)
+    {
+        StringBuilder sb = new StringBuilder(text.Length);
+        foreach (char c in text)
+        {
+            if (c >= 0xFF10 && c <= 0xFF19) // 全角数字 ０-９
+                sb.Append((char)(c - 0xFF10 + '0'));
+            else
+                sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
     public static double TryParseDouble(string text)
     {
         _ = double.TryParse(text, out double result);
@@ -88,24 +106,54 @@ public partial class StringUtils
         return int.TryParse(text, out int result) ? result : defaultValue;
     }
 
-    public static int TryExtractPositiveInt(string text)
+    public static int TryExtractPositiveInt(string text, int defaultValue = -1)
     {
         if (string.IsNullOrEmpty(text))
         {
-            return -1;
+            return defaultValue;
         }
 
         try
         {
             text = RegexHelper.ExcludeNumberRegex().Replace(text, "");
-            return int.Parse(text);
+            return TryParseInt(text, defaultValue);
         }
         catch
         {
-            return -1;
+            return defaultValue;
         }
     }
 
     [GeneratedRegex(@"[\u4e00-\u9fa5]")]
     private static partial Regex ChineseRegex();
+    
+    /// <summary>
+    /// 检查文本是否为纯英文
+    /// </summary>
+    /// <param name="text">需要检查的文本</param>
+    /// <returns>如果是纯英文返回true，否则返回false</returns>
+    public static bool IsPureEnglish(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return false;
+        
+        bool hasNonAsciiLetter = false;
+        bool hasAnyLetter = false;
+    
+        foreach (char c in text)
+        {
+            if (char.IsLetter(c))
+            {
+                hasAnyLetter = true;
+                if (!char.IsAscii(c))
+                {
+                    hasNonAsciiLetter = true;
+                    break;
+                }
+            }
+        }
+    
+        // 纯英文：有字母且全是ASCII字母
+        return hasAnyLetter && !hasNonAsciiLetter;
+    }
 }

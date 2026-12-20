@@ -7,34 +7,33 @@ namespace BetterGenshinImpact.Test.Dataset;
 public class AvatarClassifyGen
 {
     // 基础图像文件夹
-    private const string BaseDir = @"E:\HuiTask\更好的原神\自动秘境\自动战斗\队伍识别\分类器\";
+    private const string BaseDir = @"E:\HuiTask\更好的原神\侧面头像\side_src";
+    
+    // 产出文件夹
+    private const string OutputDir = @"E:\HuiTask\更好的原神\侧面头像\dateset";
 
     // 背景图像文件夹
-    private static readonly string BackgroundDir = Path.Combine(BaseDir, "background");
+    private static readonly string BackgroundDir = @"E:\HuiTask\更好的原神\侧面头像\background";
 
     private static readonly Random Rd = new Random();
+    
+    // public static readonly List<string> ImgNames = ["UI_AvatarIcon_Side_Aino.png","UI_AvatarIcon_Side_Flins.png", "UI_AvatarIcon_Side_Nefer.png", "UI_AvatarIcon_Side_Nefer.png", "UI_AvatarIcon_Side_Lauma.png"];
 
     public static void GenAll()
     {
         // 读取基础图像
-        // List<string> sideImageFiles = Directory.GetFiles(Path.Combine(BaseDir, "side_src"), "*.png", SearchOption.TopDirectoryOnly).ToList();
+        List<string> sideImageFiles = Directory.GetFiles(BaseDir, "*.png", SearchOption.TopDirectoryOnly).ToList();
         // 只用一个图像
-        List<string> sideImageFiles = Directory.GetFiles(Path.Combine(BaseDir, "side_src"), "UI_AvatarIcon_Side_Mizuki.png", SearchOption.TopDirectoryOnly).ToList();
-        // List<string> sideImageFiles2 = Directory.GetFiles(Path.Combine(BaseDir, "side_src"), "UI_AvatarIcon_Side_Iansan.png", SearchOption.TopDirectoryOnly).ToList();
-        // sideImageFiles.AddRange(sideImageFiles2);
-        // List<string> sideImageFiles3 = Directory.GetFiles(Path.Combine(BaseDir, "side_src"), "UI_AvatarIcon_Side_Citlali.png", SearchOption.TopDirectoryOnly).ToList();
-        // sideImageFiles.AddRange(sideImageFiles3);
-        // List<string> sideImageFiles4 = Directory.GetFiles(Path.Combine(BaseDir, "side_src"), "UI_AvatarIcon_Side_Lanyan.png", SearchOption.TopDirectoryOnly).ToList();
-        // sideImageFiles.AddRange(sideImageFiles4);
-        // List<string> sideImageFiles5 = Directory.GetFiles(Path.Combine(BaseDir, "side_src"), "UI_AvatarIcon_Side_XianglingCostumeWinter.png", SearchOption.TopDirectoryOnly).ToList();
-        // sideImageFiles.AddRange(sideImageFiles5);
-        // List<string> sideImageFiles6 = Directory.GetFiles(Path.Combine(BaseDir, "side_src"), "UI_AvatarIcon_Side_Mavuika.png", SearchOption.TopDirectoryOnly).ToList();
-        // sideImageFiles.AddRange(sideImageFiles6);
-
+        // List<string> sideImageFiles = [];
+        //
+        // foreach (string imgName in ImgNames)
+        // {
+        //     sideImageFiles.Add(Path.Combine(BaseDir, imgName));
+        // }
         // 生成训练集
-        GenTo(sideImageFiles, Path.Combine(BaseDir, @"dateset\train"), 200);
+        GenTo(sideImageFiles, Path.Combine(OutputDir, @"dateset\train"), 200);
         // 生成测试集
-        GenTo(sideImageFiles, Path.Combine(BaseDir, @"dateset\test"), 40);
+        GenTo(sideImageFiles, Path.Combine(OutputDir, @"dateset\test"), 40);
         // GenTo(new List<string> { sideImageFiles[1] }, Path.Combine(BaseDir, @"dateset\test"), 1);
     }
 
@@ -72,11 +71,14 @@ public class AvatarClassifyGen
             for (int i = 0; i < count; i++)
             {
                 // 随机挑选一张背景图像
-                string backgroundImageFile = Path.Combine(BackgroundDir, Directory.GetFiles(BackgroundDir, "*.png")[Rd.Next(Directory.GetFiles(BackgroundDir, "*.png").Length)]);
+                string backgroundImageFile = Path.Combine(BackgroundDir,
+                    Directory.GetFiles(BackgroundDir, "*.png")[
+                        Rd.Next(Directory.GetFiles(BackgroundDir, "*.png").Length)]);
 
                 // 从背景图像中随机取一块 128x128 的区域
                 Mat backgroundImage = Cv2.ImRead(backgroundImageFile, ImreadModes.Color);
-                Rect backgroundRect = new Rect(Rd.Next(backgroundImage.Width - 128), new Random().Next(backgroundImage.Height - 128), 128, 128);
+                Rect backgroundRect = new Rect(Rd.Next(backgroundImage.Width - 128),
+                    new Random().Next(backgroundImage.Height - 128), 128, 128);
                 Mat backgroundImageRegion = backgroundImage[backgroundRect];
 
                 // 随机平移、缩放保留区域
@@ -93,9 +95,11 @@ public class AvatarClassifyGen
                 // Cv2.ImShow("resizedSideImage", resizedSideImage);
                 var resizedMaskImage = new Mat();
                 // Cv2.Threshold(alphaChannel, alphaChannel, 200, 255, ThresholdTypes.Otsu);
-                Cv2.Resize(255 - alphaChannel, resizedMaskImage, new Size(128 * scale, 128 * scale), 0, 0, InterpolationFlags.Cubic);
+                Cv2.Resize(~alphaChannel, resizedMaskImage, new Size(128 * scale, 128 * scale), 0, 0,
+                    InterpolationFlags.Cubic);
                 var resizedAlphaChannel = new Mat();
-                Cv2.Resize(alphaChannel, resizedAlphaChannel, new Size(128 * scale, 128 * scale), 0, 0, InterpolationFlags.Cubic);
+                Cv2.Resize(alphaChannel, resizedAlphaChannel, new Size(128 * scale, 128 * scale), 0, 0,
+                    InterpolationFlags.Cubic);
 
                 // Cv2.ImShow("resizedMaskImage", resizedMaskImage);
                 // generatedImage[transformedRect] = resizedSideImage;
@@ -112,7 +116,8 @@ public class AvatarClassifyGen
                     int offsetY = Rd.Next(-ySpace, 0);
                     Debug.WriteLine($"{sideImageFileName} 缩放{scale}大于1 偏移 ({offsetX},{offsetY})");
 
-                    var roi = new Rect((resizedSideImage.Width - 128) / 2 + offsetX, (resizedSideImage.Height - 128) + offsetY, 128, 128);
+                    var roi = new Rect((resizedSideImage.Width - 128) / 2 + offsetX,
+                        (resizedSideImage.Height - 128) + offsetY, 128, 128);
                     // result = new Mat();
                     // Cv2.BitwiseAnd(backgroundImageRegionClone, backgroundImageRegionClone, result, resizedMaskImage[roi]);
                     result = Mul(backgroundImageRegionClone, resizedAlphaChannel[roi]);
@@ -126,7 +131,8 @@ public class AvatarClassifyGen
                     int offsetY = Rd.Next(-ySpace, 0);
                     Debug.WriteLine($"{sideImageFileName} 缩放{scale}小于等于1 偏移 ({offsetX},{offsetY})");
 
-                    var roi = new Rect((128 - resizedSideImage.Width) / 2 + offsetX, (128 - resizedSideImage.Height) + offsetY, resizedSideImage.Width, resizedSideImage.Height);
+                    var roi = new Rect((128 - resizedSideImage.Width) / 2 + offsetX,
+                        (128 - resizedSideImage.Height) + offsetY, resizedSideImage.Width, resizedSideImage.Height);
                     var res = new Mat();
                     // Cv2.BitwiseAnd(backgroundImageRegionClone[roi], backgroundImageRegionClone[roi], res, resizedMaskImage);
                     res = Mul(backgroundImageRegionClone[roi], resizedAlphaChannel);
@@ -146,8 +152,9 @@ public class AvatarClassifyGen
             var channels = background.Split();
             for (int i = 0; i < 3; i++)
             {
-                Cv2.Multiply(channels[i], 255 - alphaChannel, channels[i], 1 / 255.0);
+                Cv2.Multiply(channels[i], ~ alphaChannel, channels[i], 1 / 255.0);
             }
+
             Mat result = new Mat();
             Cv2.Merge(channels[..3], result);
             return result;

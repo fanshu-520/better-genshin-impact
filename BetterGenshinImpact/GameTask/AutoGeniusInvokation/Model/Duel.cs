@@ -1,9 +1,8 @@
-﻿using BetterGenshinImpact.Core.Recognition.OpenCv;
+using BetterGenshinImpact.Core.Recognition.OpenCv;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Assets;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.GameTask.Common;
 using BetterGenshinImpact.Service.Notification;
-using BetterGenshinImpact.View.Drawable;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
@@ -61,9 +60,8 @@ public class Duel
         LogScreenResolution();
         try
         {
-            Notify.Event(NotificationEvent.TcgStart).Success("自动七胜召唤启动");
+            Notify.Event(NotificationEvent.TcgStart).Success("自动七圣召唤启动");
             
-            AutoGeniusInvokationAssets.DestroyInstance();
             
             GeniusInvokationControl.GetInstance().Init(ct);
 
@@ -203,7 +201,7 @@ public class Duel
                         }
 
                         // 2. 判断使用技能
-                        if (actionCommand.GetAllDiceUseCount() > CurrentDiceCount)
+                        if (actionCommand.GetAllDiceUseCount() + actionCommand.DiceDelta > CurrentDiceCount)// 判断条件加上 DiceDelta 骰子变化
                         {
                             _logger.LogInformation("骰子不足以进行下一步：{Action}", actionCommand);
                             break;
@@ -213,7 +211,9 @@ public class Duel
                             bool useSkillRes = actionCommand.UseSkill(this);
                             if (useSkillRes)
                             {
-                                CurrentDiceCount -= actionCommand.GetAllDiceUseCount();
+                                int realCost = actionCommand.GetAllDiceUseCount() + actionCommand.DiceDelta;
+                                realCost = Math.Max(realCost, 0);
+                                CurrentDiceCount -= realCost;
                                 alreadyExecutedActionIndex.Add(i);
                                 alreadyExecutedActionCommand.Add(actionCommand);
                                 _logger.LogInformation("→指令执行完成：{Action}", actionCommand);
@@ -284,7 +284,7 @@ public class Duel
                 // 等待对方行动+回合结算
                 GeniusInvokationControl.GetInstance().WaitOpponentAction(this);
 
-                VisionContext.Instance().DrawContent.ClearAll();
+                TaskContext.Instance().Runtime?.MaskWindowDrawingBoard.ClearAll();
                 RoundNum++;
             }
         }
@@ -306,7 +306,7 @@ public class Duel
             throw;
         }
         
-        Notify.Event(NotificationEvent.TcgEnd).Success("自动七胜召唤结束");
+        Notify.Event(NotificationEvent.TcgEnd).Success("自动七圣召唤结束");
     }
 
     private HashSet<ElementalType> PredictionDiceType()
@@ -344,7 +344,7 @@ public class Duel
             }
 
             // 2. 判断使用技能
-            actionUseDiceSum += actionCommand.GetAllDiceUseCount();
+            actionUseDiceSum += Math.Max(actionCommand.GetAllDiceUseCount() + actionCommand.DiceDelta, 0);
             if (actionUseDiceSum > CurrentDiceCount)
             {
                 break;

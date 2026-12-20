@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -7,27 +7,39 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using BetterGenshinImpact.Core.Config;
+using BetterGenshinImpact.GameTask.FarmingPlan;
+using Newtonsoft.Json;
 using Wpf.Ui.Violeta.Controls;
-using static LogParse.LogParse.ConfigGroupEntity;
+using static BetterGenshinImpact.GameTask.LogParse.LogParse.ConfigGroupEntity;
+using JsonSerializer = System.Text.Json.JsonSerializer;
 
-namespace LogParse
+namespace BetterGenshinImpact.GameTask.LogParse
 {
     public class LogParse
     {
-        public static List<string> SafeReadAllLines(string filePath)
+        private static readonly string _configPath = Global.Absolute(@"log\logparse\config.json");
+        private static readonly string _assets_dir = Global.Absolute($@"GameTask\LogParse\Assets");
+        private static readonly Regex LogHeaderRegex = new(
+            @"^\[\d{2}:\d{2}:\d{2}\.\d+\] \[[^\]]+\](?: \[(?<Instance>[A-Za-z][A-Za-z0-9]*:S\d+:P\d+:T\d+)\])?",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        // 添加一个静态事件用于通知日志的生成状态
+        public static event Action<string> HtmlGenerationStatusChanged = delegate { };
+        private static void NotifyHtmlGenerationStatus(string status)
+        {
+            HtmlGenerationStatusChanged.Invoke(status);
+        }
+
+        private static List<string> SafeReadAllLines(string filePath)
         {
             var lines = new List<string>();
             try
             {
                 // 使用 FileStream 和 StreamReader，允许共享读取
-                using (var fileStream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                using (var reader = new StreamReader(fileStream))
+                using var fileStream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(fileStream);
+                while (reader.ReadLine() is { } line)
                 {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
-                    {
-                        lines.Add(line);
-                    }
+                    lines.Add(line);
                 }
             }
             catch (IOException ex)
@@ -40,25 +52,45 @@ namespace LogParse
 
         public static List<ConfigGroupEntity> ParseFile(List<(string, string)> logFiles)
         {
-            List<(string, string)> logLines = new();
+            Dictionary<string, List<(string, string)>> instanceLogLines = new(StringComparer.Ordinal);
             foreach (var logFile in logFiles)
             {
-                string[] logstrs = SafeReadAllLines(logFile.Item1).ToArray();
-                foreach (var logstr in logstrs)
+                var currentInstance = string.Empty;
+                foreach (var logLine in SafeReadAllLines(logFile.Item1))
                 {
-                    logLines.Add((logstr, logFile.Item2));
+                    var headerMatch = LogHeaderRegex.Match(logLine);
+                    if (headerMatch.Success)
+                    {
+                        var instanceGroup = headerMatch.Groups["Instance"];
+                        // 空 Instance 视为旧格式日志/伪造行（无 [BgiInstance] 字段），延续上一实例，不重置 currentInstance
+                        if (instanceGroup.Success)
+                        {
+                            currentInstance = instanceGroup.Value;
+                        }
+                    }
+
+                    if (!instanceLogLines.TryGetValue(currentInstance, out var logLines))
+                    {
+                        logLines = [];
+                        instanceLogLines[currentInstance] = logLines;
+                    }
+
+                    logLines.Add((logLine, logFile.Item2));
                 }
             }
 
-            return Parse(logLines);
+            return instanceLogLines.Values
+                .SelectMany(Parse)
+                .OrderBy(entity => entity.StartDate)
+                .ToList();
         }
 
         public static List<ConfigGroupEntity> Parse(List<(string, string)> logLines)
         {
             // var logstrs = log.Item1;
             List<ConfigGroupEntity> configGroupEntities = new();
-            ConfigGroupEntity configGroupEntity = null;
-            ConfigTask configTask = null;
+            ConfigGroupEntity? configGroupEntity = null;
+            ConfigTask? configTask = null;
             for (int i = 0; i < logLines.Count; i++)
             {
                 var logstr = logLines[i].Item1;
@@ -68,22 +100,24 @@ namespace LogParse
 
                 // 定义正则表达式
 
-                var result = parseBgiLine(@"配置组 ""(.+?)"" 加载完成，共(\d+)个脚本", logstr);
+                var result = ParseBgiLine(@"配置组 ""(.+?)"" 加载完成，共(\d+)个脚本", logstr);
                 if (result.Item1)
                 {
-                    configGroupEntity = new();
-                    configGroupEntity.Name = result.Item2[1];
-                    configGroupEntity.StartDate = parsePreDataTime(logLines, i - 1, logrq);
+                    configGroupEntity = new()
+                    {
+                        Name = result.Item2[1],
+                        StartDate = ParsePreDataTime(logLines, i - 1, logrq)
+                    };
                     configGroupEntities.Add(configGroupEntity);
                 }
 
                 if (configGroupEntity != null)
                 {
                     //配置组 "战斗" 执行结束
-                    result = parseBgiLine($"配置组 \"{configGroupEntity.Name}\" 执行结束", logstr);
+                    result = ParseBgiLine($"配置组 \"{configGroupEntity.Name}\" 执行结束", logstr);
                     if (result.Item1)
                     {
-                        configGroupEntity.EndDate = parsePreDataTime(logLines, i - 1, logrq);
+                        configGroupEntity.EndDate = ParsePreDataTime(logLines, i - 1, logrq);
                         configGroupEntity = null;
                     }
                 }
@@ -91,83 +125,101 @@ namespace LogParse
 
                 if (configGroupEntity != null)
                 {
-                    result = parseBgiLine(@"→ 开始执行路径追踪任务: ""(.+?)""", logstr);
+                    result = ParseBgiLine(@"→ 开始执行(?:地图追踪任务|JS脚本): ""(.+?)""", logstr);
                     if (result.Item1)
                     {
                         configTask = new();
                         configTask.Name = result.Item2[1];
-                        configTask.StartDate = parsePreDataTime(logLines, i - 1, logrq);
+                        configTask.StartDate = ParsePreDataTime(logLines, i - 1, logrq);
                         configGroupEntity.ConfigTaskList.Add(configTask);
                     }
 
                     if (configTask != null)
                     {
-
+                        
+                        if (logstr.Contains("此追踪脚本未正常走完！"))
+                        {
+                            configTask.Fault.PathingSuccessEnd = false;
+                        }
+                        
                         //前往七天神像复活
                         if (logstr.EndsWith("前往七天神像复活"))
                         {
                             configTask.Fault.ReviveCount++;
                         }
+
                         //传送失败，重试 n 次
-                        result = parseBgiLine($@"传送失败，重试 (\d+) 次", logstr);
+                        result = ParseBgiLine(@"传送失败，重试 (\d+) 次", logstr);
                         if (result.Item1)
                         {
                             configTask.Fault.TeleportFailCount = int.Parse(result.Item2[1]);
-               
+
                         }
+
                         //战斗超时结束
                         if (logstr == "战斗超时结束")
                         {
-                            configTask.Fault.BattleTimeoutCount ++;
-                        }                
-                        
+                            configTask.Fault.BattleTimeoutCount++;
+                        }
+
                         //重试一次路线或放弃此路线！
                         if (logstr.EndsWith("重试一次路线或放弃此路线！"))
                         {
                             configTask.Fault.RetryCount++;
                         }
-                       
-                        
-                        
+
+                        //疑似卡死，尝试脱离...
+                        if (logstr == "疑似卡死，尝试脱离...")
+                        {
+                            configTask.Fault.StuckCount++;
+                        }
+
+                        //One or more errors occurred
+                        result = ParseBgiLine(@"执行脚本时发生异常: ""(.+?)""", logstr);
+                        if (result.Item1)
+                        {
+                            configTask.Fault.ErrCount++;
+                        }
+
                         if (logstr.StartsWith("→ 脚本执行结束: \"" + configTask.Name + "\""))
                         {
-                            configTask.EndDate = parsePreDataTime(logLines, i - 1, logrq);
+                            configTask.EndDate = ParsePreDataTime(logLines, i - 1, logrq);
                             configTask = null;
                         }
 
-                        result = parseBgiLine(@"交互或拾取：""(.+?)""", logstr);
+                        result = ParseBgiLine(@"交互或拾取：""(.+?)""", logstr);
                         if (result.Item1)
                         {
-                            configTask.addPick(result.Item2[1]);
+                            configTask.AddPick(result.Item2[1]);
                         }
+                        
                     }
                 }
 
 
             }
-
-            //无论如何给个结束时间
-            if (configGroupEntity != null && configGroupEntity.EndDate == null)
+            foreach (var groupEntity in configGroupEntities)
             {
-                if ( configGroupEntity.ConfigTaskList.Count>0)
+                //无论如何给个结束时间
+                if (groupEntity is { EndDate: null })
                 {
-                    ConfigTask ct = configGroupEntity.ConfigTaskList[^1];
-                    if (ct != null)
+                    if (groupEntity.ConfigTaskList.Count > 0)
                     {
-                        configGroupEntity.EndDate = ct.EndDate;
-                        if (configGroupEntity.EndDate == null)
+                        ConfigTask ct = groupEntity.ConfigTaskList[^1];
+                        if (ct != null)
                         {
-                            configGroupEntity.EndDate = ct.StartDate;
+                            groupEntity.EndDate = ct.EndDate ?? ct.StartDate;
                         }
                     }
-                }
 
+                }
             }
+
 
             return configGroupEntities;
         }
 
-        private static (bool, List<string>) parseBgiLine(string pattern, string str)
+        private static (bool, List<string>) ParseBgiLine(string pattern, string str)
         {
             Match match = Regex.Match(str, pattern);
             if (match.Success)
@@ -178,14 +230,14 @@ namespace LogParse
             return (false, []);
         }
 
-        private static DateTime? parsePreDataTime(List<(string, string)> list, int index, string logrq)
+        private static DateTime? ParsePreDataTime(List<(string, string)> list, int index, string logrq)
         {
             if (index < 0)
             {
                 return null;
             }
 
-            (bool, List<string>) result = parseBgiLine(@"\[(\d{2}:\d{2}:\d{2})\.\d+\]", list[index].Item1);
+            (bool, List<string>) result = ParseBgiLine(@"\[(\d{2}:\d{2}:\d{2})\.\d+\]", list[index].Item1);
             if (result.Item1)
             {
                 DateTime dateTime = DateTime.ParseExact(logrq + " " + result.Item2[1], "yyyy-MM-dd HH:mm:ss", null);
@@ -207,12 +259,11 @@ namespace LogParse
             public DateTime? EndDate { get; set; }
 
             //配置人物列表xxx.json
-            public List<ConfigTask> ConfigTaskList { get; } = new();
-
-
-
+            public List<ConfigTask> ConfigTaskList { get; set; } = new();
+            
             public class ConfigTask
             {
+                public bool IsMerger { get; set; } = false;
                 public string Name { get; set; }
 
                 //开始日期
@@ -222,9 +273,11 @@ namespace LogParse
                 public DateTime? EndDate { get; set; }
 
                 //拾取字典
-                public Dictionary<string, int> Picks { get; } = new();
+                public Dictionary<string, int> Picks { get; set; } = new();
 
-                public void addPick(string val)
+                
+
+                public void AddPick(string val)
                 {
                     if (!Picks.ContainsKey(val))
                     {
@@ -233,21 +286,31 @@ namespace LogParse
 
                     Picks[val] = Picks[val] + 1;
                 }
+
                 public FaultScenario Fault { get; set; } = new();
-            
+
                 public class FaultScenario
                 {
+                    public bool PathingSuccessEnd { get; set; } = true;
                     //复活次数
                     public int ReviveCount { get; set; } = 0;
+
                     //传送失败次数
                     public int TeleportFailCount { get; set; } = 0;
+
+                    //疑似卡死次数
+                    public int StuckCount { get; set; } = 0;
+
                     //重试次数
                     public int RetryCount { get; set; } = 0;
+
                     //战斗超时
                     public int BattleTimeoutCount { get; set; } = 0;
-                
+
+                    //异常发生次数
+                    public int ErrCount { get; set; } = 0;
                 }
-                
+
             }
         }
 
@@ -292,6 +355,15 @@ namespace LogParse
             result = result.OrderBy(r => r.Date).ToList();
 
             return result;
+        }
+
+        public static string TaskNameRender (string taskName, bool enable , bool success)
+        {
+            if (enable && !success)
+            {
+                return $"<span style='color:red;'>{taskName}</span>";
+            }
+            return taskName;
         }
 
         public static string ConvertSecondsToTime(double totalSeconds)
@@ -351,33 +423,36 @@ namespace LogParse
             return customDayStart;
         }
 
-        public static string FormatNumberWithStyle(int a, int b=3)
+        public static string FormatNumberWithStyle(int a, int b = 3)
         {
-            if (a== 0)
+            if (a == 0)
             {
                 return "";
             }
+
             // Determine the style based on the condition
             string colorStyle = a >= b ? "color:red;" : string.Empty;
 
             // Return the formatted HTML string
             return $"<span style=\"font-weight:bold;{colorStyle}\">{a}</span>";
         }
+
         public static string GetNumberOrEmptyString(int number)
         {
             // 如果数字为0，返回空字符串，否则返回数字的字符串形式
             return number == 0 ? string.Empty : number.ToString();
         }
-        public static string SubtractFiveSeconds(string inputTime,int seconds)
+
+        public static string SubtractFiveSeconds(string inputTime, int seconds)
         {
             try
             {
                 // 将输入的字符串解析为 DateTime
                 DateTime parsedTime = DateTime.ParseExact(inputTime, "yyyy-MM-dd HH:mm:ss", null);
-            
+
                 // 减去 5 秒
                 DateTime resultTime = parsedTime.AddSeconds(-seconds);
-            
+
                 // 转换回指定格式的字符串并返回
                 return resultTime.ToString("yyyy-MM-dd HH:mm:ss");
             }
@@ -386,44 +461,84 @@ namespace LogParse
                 return "Invalid input time format. Please use 'yyyy-MM-dd HH:mm:ss'.";
             }
         }
-        public static string GenerHtmlByConfigGroupEntity(List<ConfigGroupEntity> configGroups, GameInfo? gameInfo,LogParseConfig.ScriptGroupLogParseConfig scriptGroupLogParseConfig)
+
+        public static string GenerHtmlByConfigGroupEntity(
+            List<ConfigGroupEntity> configGroups,
+            GameInfo? gameInfo,
+            LogParseConfig.ScriptGroupLogParseConfig scriptGroupLogParseConfig)
         {
-            (string name, Func<ConfigTask, string> value)[] colConfigs =
+            //移除空的记录
+            configGroups.RemoveAll(group => group.ConfigTaskList == null || group.ConfigTaskList.Count == 0);
+            if (scriptGroupLogParseConfig.MergerStatsSwitch)
+            {
+                configGroups = new ConfigGroupMerger().MergeConfigGroups(configGroups);
+                configGroups.Reverse();
+            }
+            
+            (string name, Func<ConfigTask, string> value, string sortType)[] colConfigs =
             [
-                (name: "名称", value: task => task.Name),
-                (name: "开始日期", value: task => task.StartDate?.ToString("yyyy-MM-dd HH:mm:ss") ?? ""),
-                (name: "结束日期", value: task => task.EndDate?.ToString("yyyy-MM-dd HH:mm:ss") ?? ""),
-                (name: "耗时", value: task => ConvertSecondsToTime((task.EndDate - task.StartDate)?.TotalSeconds ?? 0))
+                (name: "任务名称", value: task => TaskNameRender(Path.GetFileNameWithoutExtension(task.Name),scriptGroupLogParseConfig.FaultStatsSwitch,task.Fault.PathingSuccessEnd), sortType: "string"),
+                (name: "开始时间", value: task => (task.IsMerger?"<span style='color:blue'>":"")+ (task.StartDate?.ToString("yyyy-MM-dd HH:mm:ss") ?? "")+(task.IsMerger?"</span>":""), sortType: "date"),
+                (name: "结束时间", value: task => task.EndDate?.ToString("yyyy-MM-dd HH:mm:ss") ?? "", sortType: "date"),
+                (name: "任务耗时", value: task => ConvertSecondsToTime((task.EndDate - task.StartDate)?.TotalSeconds ?? 0),
+                    sortType: "number")
             ];
-            List<(string name, Func<ConfigTask, string> value)> colConfigList = new();
+            List<(string name, Func<ConfigTask, string> value, string sortType)>
+                colConfigList = new();
             colConfigList.AddRange(colConfigs);
             if (scriptGroupLogParseConfig.FaultStatsSwitch)
             {
-                colConfigList.Add((name: "复活次数", value: task => FormatNumberWithStyle(task.Fault.ReviveCount)));
-                colConfigList.Add((name: "重试次数", value: task => FormatNumberWithStyle(task.Fault.RetryCount)));
-                colConfigList.Add((name: "战斗超时次数", value: task => FormatNumberWithStyle(task.Fault.BattleTimeoutCount)));
-                colConfigList.Add((name: "传送失败次数", value: task => FormatNumberWithStyle(task.Fault.TeleportFailCount)));
+                colConfigList.Add((name: "复活次数", value: task => FormatNumberWithStyle(task.Fault.ReviveCount),
+                    sortType: "number"));
+                colConfigList.Add((name: "重试次数", value: task => FormatNumberWithStyle(task.Fault.RetryCount),
+                    sortType: "number"));
+                colConfigList.Add((name: "疑似卡死次数", value: task => FormatNumberWithStyle(task.Fault.StuckCount),
+                    sortType: "number"));
+                colConfigList.Add((name: "战斗超时次数", value: task => FormatNumberWithStyle(task.Fault.BattleTimeoutCount),
+                    sortType: "number"));
+                colConfigList.Add((name: "传送失败次数", value: task => FormatNumberWithStyle(task.Fault.TeleportFailCount),
+                    sortType: "number"));
+                colConfigList.Add((name: "异常发生次数", value: task => FormatNumberWithStyle(task.Fault.ErrCount),
+                    sortType: "number"));
             }
 
-            
-            (string name, Func<MoraStatistics, string> value)[] msColConfigs =
-            [
-                (name: "日期", value: ms => ms.Name), (name: "小怪", value: ms => GetNumberOrEmptyString(ms.SmallMonsterStatistics)),
-                (name: "最后小怪日期", value: ms => ms.LastSmallTime),
-                (name: "精英", value: ms => GetNumberOrEmptyString(ms.EliteGameStatistics)),
-                (name: "精英详细", value: ms => ms.EliteDetails), (name: "最后精英日期", value: ms => ms.LastEliteTime),
-                (name: "总计锄地摩拉", value: ms => ms.TotalMoraKillingMonstersMora.ToString()),
-                (name: "突发事件获取摩拉", value: ms => ms.EmergencyBonus)
-            ];
+
+            var msColConfigs = new (string name, Func<MoraStatistics, string> value, string sortType)[]
+            {
+                ("日期", ms => ms.Name, "date"),
+                ("小怪数量", ms => GetNumberOrEmptyString(ms.SmallMonsterStatistics), "number"),
+                ("小怪详细(摩拉/10)", ms => ms.SmallMonsterDetails, "string"),
+                ("最后小怪时间", ms => ms.LastSmallTime, "date"),
+                ("精英数量", ms => GetNumberOrEmptyString(ms.EliteGameStatistics), "number"),
+                ("精英详细", ms => ms.EliteDetails, "string"),
+                ("最后精英时间", ms => ms.LastEliteTime, "date"),
+                ("总计锄地摩拉", ms => ms.TotalMoraKillingMonstersMora.ToString(), "number"),
+                ("突发事件获取摩拉", ms => ms.EmergencyBonus, "number"),
+                ("宝箱奖励（狗粮附带）", ms => ms.ChestReward, "number")
+            };
+
             //锄地部分新曾字段
-            (string name, Func<MoraStatistics, string> value)[] col2Configs=[..msColConfigs.ToList().Where(item=>item.name!="日期" && item.name!="最后小怪日期" && item.name!="最后精英日期" && item.name!="突发事件获取摩拉"),
-                (name: "摩拉（每秒）", value: ms => (ms.TotalMoraKillingMonstersMora/(ms.StatisticsEnd-ms.StatisticsStart)?.TotalSeconds ?? 0).ToString("F2")),
-            ];
-                
-                
-                
+            var col2Configs = new (string name, Func<MoraStatistics, string> value, string sortType)[]
+            {
+                ("小怪", ms => GetNumberOrEmptyString(ms.SmallMonsterStatistics), "number"),
+                ("小怪详细(摩拉/10)", ms => ms.SmallMonsterDetails, "string"),
+                ("精英", ms => GetNumberOrEmptyString(ms.EliteGameStatistics), "number"),
+                ("精英详细", ms => ms.EliteDetails, "string"),
+                ("锄地摩拉", ms => ms.TotalMoraKillingMonstersMora.ToString(), "number"),
+                (
+                    name: "摩拉（每秒）",
+                    value: ms => (ms.TotalMoraKillingMonstersMora /
+                            (ms.StatisticsEnd - ms.StatisticsStart)?.TotalSeconds ?? 0)
+                        .ToString("F2"),
+                    sortType: "number"
+                )
+            };
+            
+            
+            
             StringBuilder html = new StringBuilder();
             //从文件解析札记数据
+            NotifyHtmlGenerationStatus("正在解析札记数据...");
             List<ActionItem> actionItems = new();
             if (gameInfo != null)
             {
@@ -433,27 +548,83 @@ namespace LogParse
                 {
                     foreach (var actionItem in actionItems)
                     {
-                        actionItem.Time = SubtractFiveSeconds(actionItem.Time,hoeingDelay);
+                        actionItem.Time = SubtractFiveSeconds(actionItem.Time, hoeingDelay);
                     }
                 }
                 
+                //  FarmingPlanData
+                
             }
+            NotifyHtmlGenerationStatus("正在生成日志分析内容...");
+            string htmlContent = GenerHtmlByConfigGroupEntity(configGroups, "日志分析", colConfigList.ToArray(),
+                col2Configs, actionItems,
+                msColConfigs,scriptGroupLogParseConfig);
 
-            return GenerHtmlByConfigGroupEntity(configGroups, "日志分析", colConfigList.ToArray(),col2Configs, actionItems, msColConfigs);
+            // 检查HTML内容大小，如果超过阈值则保存为文件
+            const int maxHtmlSize = 1 * 1024 * 1024; // 1MB 阈值，可以根据实际情况调整
+            if (htmlContent.Length > maxHtmlSize)
+            {
+                NotifyHtmlGenerationStatus($"日志分析较大({htmlContent.Length / 1024}KB)，正在保存为文件...");
+                return SaveHtmlToTempFile(htmlContent);
+            }
+            NotifyHtmlGenerationStatus("日志分析生成完成！");
+            return htmlContent;
         }
+
+        private static string SaveHtmlToTempFile(string htmlContent)
+        {
+            try
+            {
+                // 创建临时文件夹（如果不存在）
+                string tempFolder = Global.Absolute(@"log\logparse\");
+                if (!Directory.Exists(tempFolder))
+                {
+                    Directory.CreateDirectory(tempFolder);
+                }
+
+                // 创建唯一的文件名
+                string fileName = $"LogAnalysis_{DateTime.Now:yyyyMMdd_HHmmss}.html";
+                string filePath = Path.Combine(tempFolder, fileName);
+
+                // 写入HTML内容
+                File.WriteAllText(filePath, htmlContent, Encoding.UTF8);
+                NotifyHtmlGenerationStatus($"日志分析文件已保存至: .\\log\\logparse\\{fileName}");
+                // 返回文件的URI
+                return new Uri(filePath).AbsoluteUri;
+            }
+            catch (Exception ex)
+            {
+                NotifyHtmlGenerationStatus($"保存日志分析到临时文件时出错: {ex.Message}");
+                Console.WriteLine($"保存日志分析到临时文件时出错: {ex.Message}");
+                return htmlContent; // 如果保存失败，返回原始HTML内容
+            }
+        }
+
         public static string ConcatenateStrings(string a, string b)
         {
             if (string.IsNullOrEmpty(b) || b == "0")
             {
                 return "";
             }
+
             return a + b;
         }
-        public static string GenerHtmlByConfigGroupEntity(List<ConfigGroupEntity> configGroups, string title,
-            (string name, Func<ConfigTask, string> value)[] colConfigs,
-            (string name, Func<MoraStatistics, string> value)[] col2Configs,
+
+        public static string LogAssertsFileContent(string fileName)
+        {
+            string filepath = Path.Combine(_assets_dir, fileName);
+            return File.ReadAllText(filepath);
+        }
+
+        public static string GenerHtmlByConfigGroupEntity(
+            List<ConfigGroupEntity> configGroups,
+            string title,
+            (string name, Func<ConfigTask, string> value, string sortType)[] colConfigs,
+            (string name, Func<MoraStatistics, string> value, string sortType)[] col2Configs,
             List<ActionItem> actionItems,
-            (string name, Func<MoraStatistics, string> value)[] msColConfigs)
+            (string name, Func<MoraStatistics, string> value, string sortType)[] msColConfigs
+            ,LogParseConfig.ScriptGroupLogParseConfig scriptGroupLogParseConfig
+            )
         {
             StringBuilder html = new StringBuilder();
 
@@ -465,42 +636,53 @@ namespace LogParse
             html.AppendLine("    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">");
             html.AppendLine($"    <title>{title}</title>");
             html.AppendLine("    <style>");
-            html.AppendLine("        table { border-collapse: collapse; width: 100%; margin-bottom: 20px; }");
-            html.AppendLine("        th, td { border: 1px solid black; padding: 8px; text-align: left; }");
-            html.AppendLine("        th { background-color: #f2f2f2; }");
-            html.AppendLine("    tr:nth-child(odd) {   background-color: #eaeaea; /* 奇数行颜色 */    }");
-            html.AppendLine("    tr:nth-child(even) { background-color: #f9f9f9; /* 偶数行颜色 */}");
+            html.AppendLine(LogAssertsFileContent("log.css"));
             html.AppendLine("    </style>");
+            html.AppendLine("    <script>");
+            html.AppendLine(LogAssertsFileContent("log.js"));
+            html.AppendLine("    </script>");
             html.AppendLine("</head>");
             html.AppendLine("<body>");
+            if (scriptGroupLogParseConfig.GenerateFarmingPlanData)
+            {
+                DailyFarmingData dailyData =  FarmingStatsRecorder.ReadDailyFarmingData();
+                var ft = dailyData.getFinalTotalMobCount();
+                var cap = dailyData.getFinalCap();
+                // 保存更新后的数据
+                html.AppendLine($"实时锄地进度:[小怪:{ft.TotalNormalMobCount}/{cap.DailyMobCap}" +
+                                $",精英:{ft.TotalEliteMobCount}/{cap.DailyEliteCap}]"+(dailyData.EnableMiyousheStats()?"(合并米游社数据)":""));
+            }
+            
+            // 修改 colspan 计算逻辑
             int colspan = colConfigs.Length;
 
             if (actionItems.Count > 0)
             {
-                
-                colspan = colspan +col2Configs.Length;
+                colspan = colspan + col2Configs.Length;
                 // 按时间分组，考虑每天凌晨4点为新的一天
                 var groupedByCustomDay = actionItems.GroupBy(item => GetCustomDay(item.Time))
                     .OrderBy(group => group.Key)
                     .Reverse().ToList();
 
-                html.AppendLine($"<h2>按日摩拉收益统计</h2>");
+                html.AppendLine("<h2>按日摩拉收益统计</h2>");
+                html.AppendLine("<div class=\"sticky-table\">");
                 html.AppendLine("<table>");
-                
-                html.AppendLine("    <tr>");
+                html.AppendLine("    <thead>");
+                html.AppendLine("    <tr class=\"sticky-header\">");
                 foreach (var item in msColConfigs)
                 {
-                    html.AppendLine($"        <th>{item.name}</th>");
+                    html.AppendLine($"        <th data-sort-type=\"{item.sortType}\">{item.name}</th>");
                 }
-
                 html.AppendLine("    </tr>");
-
+                html.AppendLine("    </tr>");
+                html.AppendLine("</thead>");
+                html.AppendLine("<tbody>");
 
                 foreach (var group in groupedByCustomDay)
                 {
                     //按天统计
                     MoraStatistics ms = new MoraStatistics();
-                    ms.Name = group.Key.ToString("D");
+                    ms.Name = group.Key.ToString("yyyy-MM-dd");
                     ms.ActionItems.AddRange(group.ToList());
                     html.AppendLine("    <tr>");
                     foreach (var item in msColConfigs)
@@ -510,51 +692,60 @@ namespace LogParse
 
                     html.AppendLine("    </tr>");
                 }
+
+                html.AppendLine("</tbody>");
                 html.AppendLine("</table>");
+                html.AppendLine("</div>");
             }
 
             MoraStatistics allms = new MoraStatistics();
             allms.ActionItems.AddRange(actionItems);
-         
+
             
+            int groupIndex = 0;
             // 遍历每个配置组生成表格
             foreach (var group in configGroups)
             {
+                List<Dictionary<string, object>> farmingPlanJsonList = new();
+                groupIndex++;
                 TimeSpan? timeDiff = group.EndDate - group.StartDate;
                 double totalSeconds = timeDiff?.TotalSeconds ?? 0;
                 MoraStatistics groupms = allms.GetFilterMoraStatistics(item =>
                     {
                         DateTime dt = DateTime.Parse(item.Time);
-                        if (dt>=group.StartDate && dt<=group.EndDate)
+                        if (dt >= group.StartDate && dt <= group.EndDate)
                         {
                             return true;
                         }
+
                         return false;
                     }
                 );
-                groupms.StatisticsStart=group.StartDate;
-                groupms.StatisticsEnd=group.EndDate;
+                groupms.StatisticsStart = group.StartDate;
+                groupms.StatisticsEnd = group.EndDate;
+                html.AppendLine($"<h2>配置组：{group.Name}</h2>");
                 html.AppendLine(
-                $"<h2>配置组：{group.Name}({group.StartDate?.ToString("yyyy-MM-dd HH:mm:ss")}-{group.EndDate?.ToString("yyyy-MM-dd HH:mm:ss")})，耗时{ConvertSecondsToTime(totalSeconds)}</h2>");
-                
+                    $"<h3>{group.StartDate?.ToString("yyyy-MM-dd HH:mm:ss")}-{group.EndDate?.ToString("yyyy-MM-dd HH:mm:ss")}</h3>");
+                html.AppendLine($"<h3>耗时{ConvertSecondsToTime(totalSeconds)}</h3>");
+                html.AppendLine("<div class=\"sticky-table\">");
                 html.AppendLine("<table>");
-                html.AppendLine("    <tr>");
-                foreach (var item in colConfigs)
+                html.AppendLine("    <thead>");
+                html.AppendLine("    <tr class=\"sticky-header\">");
+                foreach (var col in colConfigs)
                 {
-                    html.AppendLine($"        <th>{item.name}</th>");
+                    html.AppendLine($"        <th data-sort-type=\"{col.sortType}\">{col.name}</th>");
                 }
-
                 if (actionItems.Count > 0)
                 {
-                    foreach (var item in col2Configs)
+                    foreach (var col in col2Configs)
                     {
-                        html.AppendLine($"        <th>{item.name}</th>");
+                        html.AppendLine($"        <th data-sort-type=\"{col.sortType}\">{col.name}</th>");
                     }
                 }
-
                 html.AppendLine("    </tr>");
-                
-                
+                html.AppendLine("    </thead>");
+                html.AppendLine("    <tbody>");
+
                 // 合并所有任务的 Picks
                 Dictionary<string, int> mergedPicks = new Dictionary<string, int>();
                 foreach (var task in group.ConfigTaskList)
@@ -570,34 +761,93 @@ namespace LogParse
                     }
 
                     // 任务行
-
                     timeDiff = task.EndDate - task.StartDate;
                     totalSeconds = timeDiff?.TotalSeconds ?? 0;
                     html.AppendLine("    <tr>");
-                    foreach (var item in colConfigs)
+
+                    // 修改第一列（名称列）的样式
+                    for (int i = 0; i < colConfigs.Length; i++)
                     {
-                        html.AppendLine($"        <td>{item.value.Invoke(task)}</td>");
+                        var item = colConfigs[i];
+                        if (i == 0) // 名称列
+                        {
+                            html.AppendLine(
+                                $"        <td class=\"main-row-name\" rowspan=\"2\">{item.value.Invoke(task)}</td>");
+                        }
+                        else
+                        {
+                            html.AppendLine($"        <td>{item.value.Invoke(task)}</td>");
+                        }
                     }
+
                     if (actionItems.Count > 0)
                     {
                         MoraStatistics configTaskMs = groupms.GetFilterMoraStatistics(item =>
                             {
                                 DateTime dt = DateTime.Parse(item.Time);
-                                if (dt>=task.StartDate && dt<=task.EndDate)
+                                if (dt >= task.StartDate && dt <= task.EndDate)
                                 {
                                     return true;
                                 }
+
                                 return false;
                             }
                         );
-                        configTaskMs.StatisticsStart=task.StartDate;
-                        configTaskMs.StatisticsEnd=task.EndDate;
+                        configTaskMs.StatisticsStart = task.StartDate;
+                        configTaskMs.StatisticsEnd = task.EndDate;
+
+                        if (configTaskMs.ActionItems.Count >0)
+                        {
+                            //farmingPlanJsonList
+                            // 构建配置
+                            var fp = new Dictionary<string, object>
+                            {
+                                ["name"] = task.Name.Replace(".json",""),
+                                ["cover"] = new Dictionary<string, object>
+                                {
+                                    ["info"] = new Dictionary<string, object>(),
+                                    ["farming_info"] = new Dictionary<string, object>
+                                    {
+                                        ["normal_mob_count"] = configTaskMs.SmallMonsterStatistics,
+                                        ["elite_mob_count"] = configTaskMs.EliteGameStatistics,
+                                        ["duration_seconds"] = timeDiff.HasValue ? timeDiff.Value.TotalSeconds : 0,
+                                        ["elite_details"] = configTaskMs.EliteDetails,
+                                        ["total_mora"] = configTaskMs.TotalMoraKillingMonstersMora
+                                    }
+                                } };
+                            if (configTaskMs.EliteGameStatistics == 0)
+                            {
+                                //纯小怪给与区分怪物标志
+                                ((Dictionary<string, object>)((Dictionary<string, object>)fp["cover"])["info"])
+                                    ["enable_monster_loot_split"] = true;
+                            }
+                            farmingPlanJsonList.Add(fp);
+                        }
+                        
+    
                         foreach (var item in col2Configs)
                         {
-
                             html.AppendLine($"        <td>{item.value.Invoke(configTaskMs)}</td>");
                         }
                     }
+
+                    html.AppendLine("    </tr>");
+
+                    // 添加附属行显示该任务的拾取物
+                    var taskSortedPicks = task.Picks.OrderByDescending(p => p.Value)
+                        .Select(p => $"{p.Key} ({p.Value})");
+
+                    html.AppendLine("    <tr class=\"sub-row\">");
+                    // 跳过第一列，因为已经在主行中使用了rowspan="2"
+                    // 计算实际的 colspan 值
+                    int actualColspan = colConfigs.Length - 1;
+                    if (actionItems.Count > 0)
+                    {
+                        actualColspan += col2Configs.Length;
+                    }
+
+                    html.AppendLine(
+                        $"        <td colspan=\"{actualColspan}\">拾取物: {string.Join(", ", taskSortedPicks)}</td>");
                     html.AppendLine("    </tr>");
                 }
 
@@ -605,32 +855,51 @@ namespace LogParse
                 var sortedPicks = mergedPicks.OrderByDescending(p => p.Value)
                     .Select(p => $"{p.Key} ({p.Value})");
 
-                // Picks 行
-                html.AppendLine("    <tr>");
-
-                html.AppendLine(
-                    $"        <td colspan=\"{colspan}\">拾取物: {string.Join(", ", sortedPicks)}</td>");
+                // 修改拾取物行添加 ignore-sort 类
+                html.AppendLine("    <tr class=\"ignore-sort\">");
+                html.AppendLine($"        <td colspan=\"{colspan}\">拾取物: {string.Join(", ", sortedPicks)}</td>");
                 html.AppendLine("    </tr>");
 
                 if (actionItems.Count > 0)
                 {
-                    //锄地总计
-                    html.AppendLine("    <tr>");
-
+                    html.AppendLine("    <tr class=\"ignore-sort\">");
                     html.AppendLine(
-                        $"        <td colspan=\"{colspan}\">锄地总计:{ ConcatenateStrings("小怪：", groupms.SmallMonsterStatistics.ToString()) +
-                                                                   /*ConcatenateStrings(",最后一只小怪挂于", groupms.LastSmallTime) +*/
-                                                                   ConcatenateStrings(",精英怪数量：", groupms.EliteGameStatistics.ToString()) +
-                                                                   ConcatenateStrings(",精英详细:", groupms.EliteDetails) +
-                                                                   /*ConcatenateStrings(",最后一只精英挂于", groupms.LastEliteTime) +*/
-                                                                   ConcatenateStrings(",合计锄地摩拉：", groupms.TotalMoraKillingMonstersMora.ToString())+
-                                                                   ConcatenateStrings("，每秒摩拉", (groupms.TotalMoraKillingMonstersMora/(groupms.StatisticsEnd-groupms.StatisticsStart)?.TotalSeconds ?? 0).ToString("F2"))}");
+                        $"        <td colspan=\"{colspan}\">锄地总计:{ConcatenateStrings("小怪：", groupms.SmallMonsterStatistics.ToString()) +
+                                                                  /*ConcatenateStrings(",最后一只小怪挂于", groupms.LastSmallTime) +*/
+                                                                  ConcatenateStrings(",精英怪数量：", groupms.EliteGameStatistics.ToString()) +
+                                                                  ConcatenateStrings(",精英详细:", groupms.EliteDetails) +
+                                                                  /*ConcatenateStrings(",最后一只精英挂于", groupms.LastEliteTime) +*/
+                                                                  ConcatenateStrings(",合计锄地摩拉：", groupms.TotalMoraKillingMonstersMora.ToString()) +
+                                                                  ConcatenateStrings("，每秒摩拉", (groupms.TotalMoraKillingMonstersMora / (groupms.StatisticsEnd - groupms.StatisticsStart)?.TotalSeconds ?? 0).ToString("F2"))}");
                     html.AppendLine("    </tr>");
 
                 }
-                
-                
+                if (farmingPlanJsonList.Count > 0)
+                {
+                    html.AppendLine("    <tr class=\"ignore-sort\">");
+
+                    html.AppendLine(
+                        $"        <td colspan=\"{colspan}\"><div>锄地规划数据：<button onclick=\"togglePre('farmingPlan{groupIndex}', this)\">显示 JSON</button><button id=\"copyBtn\" onclick=\"copyPreContent('farmingPlan{groupIndex}')\">复制到剪贴板</button>\n<pre style=\"display:none;\" id=\"farmingPlan{groupIndex}\">");
+                    var controlMap = new Dictionary<string, object>
+                    {
+                        ["global_cover"] = new Dictionary<string, object>
+                        {
+                            ["farming_info"] = new Dictionary<string, object>
+                            {
+                                ["allow_farming_count"] = true,
+                                ["primary_target"] = ""
+                            }
+                        },
+                        ["json_list"] = farmingPlanJsonList
+                    };
+                    html.AppendLine(JsonConvert.SerializeObject(controlMap, Formatting.Indented));
+
+                    html.AppendLine(" </pre> </div></tr>");     
+                }
+
+
                 html.AppendLine("</table>");
+                html.AppendLine("</div>"); // 关闭 sticky-table div
             }
 
             // HTML尾部
@@ -640,7 +909,7 @@ namespace LogParse
             return html.ToString();
         }
 
-        private static string configPath = Global.Absolute(@"log\logparse\config.json");
+
 
         public static void WriteConfigFile(LogParseConfig config)
         {
@@ -649,7 +918,7 @@ namespace LogParse
                 WriteIndented = true // 启用格式化（缩进）
             };
             var content = JsonSerializer.Serialize(config, options);
-            string directoryPath = Path.GetDirectoryName(configPath);
+            string directoryPath = Path.GetDirectoryName(_configPath);
 
             if (!Directory.Exists(directoryPath))
             {
@@ -657,19 +926,20 @@ namespace LogParse
                 Directory.CreateDirectory(directoryPath);
             }
 
-            File.WriteAllText(configPath, content);
+            File.WriteAllText(_configPath, content);
         }
 
         public static LogParseConfig LoadConfig()
         {
-            LogParseConfig config = null;
-            if (File.Exists(configPath))
+            LogParseConfig? config = null;
+            if (File.Exists(_configPath))
             {
                 try
                 {
-                    config = JsonSerializer.Deserialize<LogParseConfig>(File.ReadAllText(configPath));
+                    config = JsonSerializer.Deserialize<LogParseConfig>(File.ReadAllText(_configPath)) ??
+                             throw new NullReferenceException();
                 }
-                catch (Exception e)
+                catch (NullReferenceException)
                 {
                     Toast.Warning("读取日志分析配置文件失败！");
                     config = new LogParseConfig();

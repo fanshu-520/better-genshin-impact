@@ -1,16 +1,17 @@
-﻿using BetterGenshinImpact.Core.Recognition;
-using BetterGenshinImpact.Core.Simulator;
+using BetterGenshinImpact.Core.Input;
+using BetterGenshinImpact.Core.Recognition;
 using BetterGenshinImpact.Core.Simulator.Extensions;
 using BetterGenshinImpact.GameTask.Common.BgiVision;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
+using BetterGenshinImpact.GameTask.Common.Exceptions;
 using BetterGenshinImpact.GameTask.Model.Area;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using BetterGenshinImpact.GameTask.Common.Exceptions;
 using Vanara.PInvoke;
 using static BetterGenshinImpact.GameTask.Common.TaskControl;
 
@@ -26,11 +27,14 @@ public class SwitchPartyTask
 
     public async Task<bool> Start(string partyName, CancellationToken ct)
     {
+        bool isInPartyViewUi = false;
+
         Logger.LogInformation("尝试切换至队伍: {Name}", partyName);
         using var ra1 = CaptureToRectArea();
 
         if (!Bv.IsInPartyViewUi(ra1))
         {
+            isInPartyViewUi = true;
             // 如果不在主界面，则返回主界面
             if (!Bv.IsInMainUi(ra1))
             {
@@ -44,18 +48,28 @@ public class SwitchPartyTask
             }
 
             // 尝试打开队伍配置页面
-            Simulation.SendInput.SimulateAction(GIActions.OpenPartySetupScreen);
-
-            // 考虑加载时间 2s，共检查 5s，如果失败则抛出异常
+            const int maxAttempts = 2;
             bool isOpened = false;
-            for (int i = 0; i < 5; i++) // 检查 5 次
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                await Delay(1000, ct);
-                using var raCheck = CaptureToRectArea();
-                if (Bv.IsInPartyViewUi(CaptureToRectArea()))
+                InputHub.Foreground.SimulateAction(GIActions.OpenPartySetupScreen);
+
+                // 考虑加载时间 2s，共检查 4.2s，如果失败则抛出异常
+
+                for (int i = 0; i < 7; i++) // 检查 7 次
                 {
-                    isOpened = true;
-                    break;
+                    await Delay(600, ct);
+                    using var raCheck = CaptureToRectArea();
+                    if (Bv.IsInPartyViewUi(raCheck))
+                    {
+                        isOpened = true;
+                        break;
+                    }
+                }
+
+                if (isOpened)
+                {
+                    break; // 页面已打开，跳出循环
                 }
             }
 
@@ -68,120 +82,176 @@ public class SwitchPartyTask
         await Delay(500, ct);
 
         using var ra = CaptureToRectArea();
-        var partyViewBtn = ra.Find(ElementAssets.Instance.PartyBtnChooseView);
+        var partyViewBtn = ra.Find(ElementRecognition.Get("PartyBtnChooseView", ra));
 
         // OCR 当前队伍名称（无法单字，中间禁止空格）
-        var currTeamNameRaList = ra.FindMulti(new RecognitionObject
+        var currTeamName = ra.Find(new RecognitionObject
         {
             RecognitionType = RecognitionTypes.Ocr,
             RegionOfInterest = new Rect(partyViewBtn.Right, partyViewBtn.Top, (int)(350 * _assetScale),
                 partyViewBtn.Height)
-        });
-
-        var currTeamName = string.Join("",
-            currTeamNameRaList.Select(x => x.Text).Where(x => !string.IsNullOrWhiteSpace(x)));
-        // Logger.LogInformation("切换队伍，当前队伍名称: {Text}", currTeamName);
-        if (currTeamName == partyName)
+        }).Text;
+        
+        var tempName = currTeamName
+            .Replace("\"", "")        // 移除所有双引号（核心新增，解决日志里的""问题）
+            .Replace("\r\n", "")      // 清理Windows换行符
+            .Replace("\r", "");   // 先清理所有双引号，避免引号干扰后续处理
+                              
+        // 核心逻辑：找到第一个换行符(\n)的位置，截断并删除换行+后面所有字符
+        int firstNewLineIndex = tempName.IndexOf('\n');
+        if (firstNewLineIndex != -1) // 存在换行符，截取到换行符前
         {
-            Logger.LogInformation("切换队伍，当前队伍[{Name}]即为目标队伍，无需切换", partyName);
-            Simulation.SendInput.Keyboard.KeyPress(User32.VK.VK_ESCAPE);
-            await Delay(500, ct);
-            await _returnMainUiTask.Start(ct);
+            tempName = tempName.Substring(0, firstNewLineIndex);
+        }
+                          
+        // 最后统一去首尾所有空白（空格、制表符、回车符\r等），得到纯净队伍名
+        currTeamName = tempName.Trim();
+
+        Logger.LogInformation("切换队伍，当前队伍名称: {Text}，使用正则表达式规则进行模糊匹配", currTeamName);
+        if (Regex.IsMatch(currTeamName, partyName))
+        {
+            Logger.LogInformation("当前队伍[{Name}]即为目标队伍，无需切换", currTeamName);
+            if (isInPartyViewUi)
+            {
+                InputHub.Foreground.Keyboard.KeyPress(User32.VK.VK_ESCAPE);
+                await Delay(500, ct);
+                await _returnMainUiTask.Start(ct);
+            }
+
             return true;
         }
 
-        // 点击队伍选择按钮
-        partyViewBtn.Click();
-        await Delay(500, ct);
+        var menu = await NewRetry.WaitForElementAppear(
+            ElementRecognition.Get("PartyBtnDelete"),
+            () => partyViewBtn.Click(),// 点击队伍选择按钮
+            ct,
+            4,
+            500
+        );
+        if (!menu)
+        {
+            throw new PartySetupFailedException("未能打开队伍选择页面");
+        }
 
         ImageRegion? switchRa = null;
         Region? partyDeleteBtn = null;
-        var openPartyChooseSuccess = await NewRetry.WaitForAction(() =>
+        using (var ocrRa = CaptureToRectArea())
         {
-            switchRa = CaptureToRectArea();
-            partyDeleteBtn = switchRa.Find(ElementAssets.Instance.PartyBtnDelete);
-            return partyDeleteBtn.IsExist();
-        }, ct, 5);
+            var openPartyChooseSuccess = await NewRetry.WaitForAction(() =>
+            {
+                switchRa = ocrRa;
+                partyDeleteBtn = switchRa.Find(ElementRecognition.Get("PartyBtnDelete", switchRa));
+                return partyDeleteBtn.IsExist();
+            }, ct, 5);
 
-        if (!openPartyChooseSuccess || switchRa == null || partyDeleteBtn == null)
-        {
-            throw new PartySetupFailedException("未能打开队伍配置界面");
+            if (!openPartyChooseSuccess || switchRa == null || partyDeleteBtn == null)
+            {
+                throw new PartySetupFailedException("未能打开队伍配置界面");
+            }
         }
 
+        // 点击到最上方
+        await Task.Delay(50, ct);
+        GameCaptureRegion.GameRegion1080PPosClick(700, 125);
+        await Task.Delay(50, ct);
+        InputHub.Foreground.Mouse.LeftButtonDown();
+        await Task.Delay(450, ct);
+        InputHub.Foreground.Mouse.LeftButtonUp();
+        await Task.Delay(100, ct);
 
-        var nextX = partyDeleteBtn.Left;
-        var nextY = partyDeleteBtn.Top - partyDeleteBtn.Height * 2;
-
-        // 滚轮到最上方
-        switchRa.MoveTo(nextX, nextY);
-        await Delay(10, ct);
-        for (var i = 0; i < 100; i++)
+        Rect regionOfInterest = new Rect(0, (int)(80 * _assetScale), partyDeleteBtn.Right, partyDeleteBtn.Top - (int)(80 * _assetScale));
+        RecognitionObject recognitionObject = new RecognitionObject
         {
-            Simulation.SendInput.Mouse.VerticalScroll(1);
-            await Delay(10, ct);
-        }
-
-        await Delay(200, ct);
-
+            RecognitionType = RecognitionTypes.Ocr,
+            RegionOfInterest = regionOfInterest,
+            DrawOnWindow = true,
+            Name = "队伍名称",
+            DrawOnWindowPen= System.Drawing.Pens.White
+        };
         // 逐页查找
-        for (var i = 0; i < 11; i++)
+        try
         {
-            var page = CaptureToRectArea();
-            var found = await FindPage(partyName, page, partyDeleteBtn, ct);
-            if (found)
+            for (var i = 0; i < 16; i++)    // 6.0版本最多20个队伍
             {
-                return true;
-            }
+                using var page = CaptureToRectArea();
 
-            // 点击下一页
-            if (i == 0)
-            {
-                // #ebe4d8 首次点一下第一个，防止第五个被点击过
-                page.ClickTo(600 * _assetScale, 200 * _assetScale);
-            }
+                var partySwitchNameRaList = page.FindMulti(recognitionObject);
 
-            page.ClickTo(nextX, nextY); // 点击最下方队伍下移
-            await Delay(400, ct);
+                if (partySwitchNameRaList == null || partySwitchNameRaList.Count <= 0)
+                {
+                    Logger.LogInformation("管理队伍界面文字识别失败");
+                    break;
+                }
+
+                // 当前页存在则直接点击
+                foreach (var textRegion in partySwitchNameRaList)
+                {
+                    if (Regex.IsMatch(textRegion.Text, partyName))
+                    {
+                        page.ClickTo(textRegion.Right + 100 * _assetScale, textRegion.Bottom);
+                        await Delay(200, ct);
+                        Logger.LogInformation("切换队伍成功: {Text}", textRegion.Text);
+                        await ConfirmParty(page, ct, isInPartyViewUi);
+
+                        RunnerContext.Instance.ClearCombatScenes();
+                        return true;
+                    }
+                }
+
+                Region? lowest = partySwitchNameRaList.Where(r => r.X > 35 * _assetScale && r.X < 100 * _assetScale).OrderBy(r => r.Y).LastOrDefault();
+                lowest?.DrawSelf("底部的队伍");
+                if (lowest == null)
+                {
+                    Logger.LogWarning("管理队伍界面无法识别到底部队伍文字，当前识别结果：{Text}", string.Join(" | ", partySwitchNameRaList.Select(r => r.Text)));
+                    break;
+                }
+
+                if (lowest.Y < 777 * _assetScale)   // 如果最底下是空队伍则不会有队伍名，以此判断是否已遍历完成
+                {
+                    Logger.LogInformation("已抵达最后一个队伍");
+                    break;
+                }
+
+                // 点击下一页
+                if (i == 0)
+                {
+                    // #ebe4d8 首次点一下第一个，防止第五个被点击过
+                    page.ClickTo(600 * _assetScale, 200 * _assetScale);
+                    await Task.Delay(300, ct); // 等待动画
+                }
+
+                page.ClickTo(regionOfInterest.X + regionOfInterest.Width / 2, lowest.Bottom); // 点击最下方队伍下移
+                await Delay(400, ct);
+            }
+        }
+        finally
+        {
+            TaskContext.Instance().Runtime?.MaskWindowDrawingBoard.ClearAll();
         }
 
         // 未找到
         Logger.LogError("未找到队伍: {Name}，返回主界面", partyName);
+        Logger.LogInformation("如果找不到设定的队伍名，有可能是文字识别效果不佳，请尝试正则表达式");
         await _returnMainUiTask.Start(ct);
         return false;
-
     }
 
-    private async Task<bool> FindPage(string partyName, ImageRegion page, Region partyDeleteBtn, CancellationToken ct)
+    private async Task ConfirmParty(ImageRegion page, CancellationToken ct, bool isInPartyViewUi = false)
     {
-        var partySwitchNameRaList = page.FindMulti(new RecognitionObject
+        var r1 = Bv.ClickWhiteConfirmButton(page, new Rect(0, page.Height / 4, page.Width / 4, page.Height - page.Height / 4));
+        var partyChooseUiClosed = await NewRetry.WaitForAction(() =>
         {
-            RecognitionType = RecognitionTypes.Ocr,
-            RegionOfInterest = new Rect(0, (int)(80 * _assetScale), partyDeleteBtn.Right, partyDeleteBtn.Top - (int)(80 * _assetScale))
-        });
-
-        // 当前页存在则直接点击
-        foreach (var textRegion in partySwitchNameRaList)
+            using var ra2 = CaptureToRectArea();
+            return ra2.Find(ElementRecognition.Get("PartyBtnDelete", ra2)).IsEmpty();
+        }, ct, 10);
+        if (!partyChooseUiClosed)
         {
-            if (textRegion.Text == partyName)
-            {
-                page.ClickTo(textRegion.Right + textRegion.Width, textRegion.Bottom);
-                await Delay(200, ct);
-                Logger.LogInformation("切换队伍成功: {Text}", textRegion.Text);
-                await ConfirmParty(page, ct);
-                return true;
-            }
+            throw new PartySetupFailedException("选择队伍失败，等待队伍切换超时！");
         }
-
-        return false;
-    }
-
-    private async Task ConfirmParty(ImageRegion page, CancellationToken ct)
-    {
-        var r1 = Bv.ClickWhiteConfirmButton(page.DeriveCrop(0, page.Height / 4, page.Width / 4, page.Height - page.Height / 4));
-        await Delay(1000, ct);
+        await Delay(200, ct);
         using var ra = CaptureToRectArea();
-        var r2 = Bv.ClickWhiteConfirmButton(ra.DeriveCrop(page.Width - page.Width / 4, page.Height / 4, page.Width / 4, page.Height - page.Height / 4));
+        var r2 = Bv.ClickWhiteConfirmButton(ra, new Rect(page.Width - page.Width / 4, page.Height / 4, page.Width / 4, page.Height - page.Height / 4));
         await Delay(500, ct);
-        await _returnMainUiTask.Start(ct);
+        if (isInPartyViewUi) await _returnMainUiTask.Start(ct);
     }
 }

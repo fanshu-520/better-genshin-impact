@@ -15,7 +15,12 @@ namespace BetterGenshinImpact.GameTask.Placeholder;
 public class TestTrigger : ITaskTrigger
 {
     public string Name => "自定义占位触发器";
-    public bool IsEnabled { get; set; }
+
+    /// <summary>
+    /// 开发测试用，默认不启用
+    /// </summary>
+    public bool IsEnabledByConfig => false;
+
     public int Priority => 9999;
     public bool IsExclusive { get; private set; }
 
@@ -31,9 +36,8 @@ public class TestTrigger : ITaskTrigger
         //_autoGeniusInvokationAssets = new AutoGeniusInvokationAssets();
     }
 
-    public void Init()
+    public void OnDisabled()
     {
-        IsEnabled = false;
         IsExclusive = false;
     }
 
@@ -157,7 +161,7 @@ public class TestTrigger : ITaskTrigger
 
         if (contours.Length > 0)
         {
-            var maxRect = Rect.Empty;
+            Rect maxRect = default;
             var maxIndex = 0;
             for (int i = 0; i < contours.Length; i++)
             {
@@ -239,7 +243,7 @@ public class TestTrigger : ITaskTrigger
 
     public void TestCamera(CaptureContent content)
     {
-        var mat = new Mat(content.CaptureRectArea.SrcGreyMat, new Rect(62, 19, 212, 212));
+        var mat = new Mat(content.CaptureRectArea.CacheGreyMat, new Rect(62, 19, 212, 212));
         Cv2.GaussianBlur(mat, mat, new Size(3, 3), 0);
         // 极坐标展开
         var centerPoint = new Point2f(mat.Width / 2f, mat.Height / 2f);

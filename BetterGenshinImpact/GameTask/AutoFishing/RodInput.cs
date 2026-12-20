@@ -1,4 +1,5 @@
-﻿namespace BetterGenshinImpact.GameTask.AutoFishing;
+
+namespace BetterGenshinImpact.GameTask.AutoFishing;
 
 public record RodInput
 {

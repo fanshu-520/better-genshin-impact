@@ -1,19 +1,20 @@
 ﻿using BetterGenshinImpact.GameTask;
-using BetterGenshinImpact.Helpers.Extensions;
+using BetterGenshinImpact.GameTask.Common;
 using Fischless.GameCapture;
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Windows;
 using System.Windows.Media;
-using BetterGenshinImpact.Helpers;
+using System.Windows.Media.Imaging;
+using BetterGenshinImpact.Helpers.Extensions;
 using Wpf.Ui.Violeta.Controls;
+using Size = OpenCvSharp.Size;
 
 namespace BetterGenshinImpact.View;
 
-public partial class CaptureTestWindow : Window
+public partial class CaptureTestWindow
 {
     private IGameCapture? _capture;
+    private Size _cacheSize;
 
     private long _captureTime;
     private long _transferTime;
@@ -44,15 +45,13 @@ public partial class CaptureTestWindow : Window
             return;
         }
 
+        // 截图方式是 BitBlt 时关闭原神的窗口化优化，只对下次启动的游戏生效
+        WindowedOptimizationRegistryHelper.DisableIfEnabled(TaskContext.Instance().Config, TaskControl.Logger,
+            SystemControl.GetProcessImagePath(hWnd));
+
         _capture = GameCaptureFactory.Create(captureMode);
         //_capture.IsClientEnabled = true;
-        _capture.Start(hWnd,
-            new Dictionary<string, object>()
-            {
-                { "useBitmapCache", TaskContext.Instance().Config.WgcUseBitmapCache },
-                { "autoFixWin11BitBlt", OsVersionHelper.IsWindows11 && TaskContext.Instance().Config.AutoFixWin11BitBlt }
-            }
-        );
+        _capture.Start(hWnd);
 
         CompositionTarget.Rendering += Loop;
     }
@@ -61,18 +60,27 @@ public partial class CaptureTestWindow : Window
     {
         var sw = new Stopwatch();
         sw.Start();
-        var bitmap = _capture?.Capture();
+        using var captureFrame = _capture?.Capture();
+        var mat = captureFrame?.Frame;
         sw.Stop();
         Debug.WriteLine("截图耗时:" + sw.ElapsedMilliseconds);
         _captureTime += sw.ElapsedMilliseconds;
 
-        if (bitmap != null)
+        if (mat != null)
         {
-            Debug.WriteLine($"Bitmap:{bitmap.Width}x{bitmap.Height}");
+            Debug.WriteLine($"Bitmap:{mat.Width}x{mat.Height}");
             _captureCount++;
             sw.Reset();
             sw.Start();
-            DisplayCaptureResultImage.Source = bitmap.ToBitmapImage();
+            if (_cacheSize != mat.Size())
+            {
+                DisplayCaptureResultImage.Source = mat.ToWriteableBitmap();
+                _cacheSize = mat.Size();
+            }
+            else
+            {
+                mat.UpdateWriteableBitmap((WriteableBitmap)DisplayCaptureResultImage.Source);
+            }
             sw.Stop();
             Debug.WriteLine("转换耗时:" + sw.ElapsedMilliseconds);
             _transferTime += sw.ElapsedMilliseconds;

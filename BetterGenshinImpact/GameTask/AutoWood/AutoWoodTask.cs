@@ -1,13 +1,14 @@
-﻿using BetterGenshinImpact.Core.Recognition.OCR;
-using BetterGenshinImpact.Core.Simulator;
+using BetterGenshinImpact.Core.Input;
+using BetterGenshinImpact.Core.Recognition.OCR;
+using BetterGenshinImpact.Core.Recognition;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
-using BetterGenshinImpact.GameTask.AutoWood.Assets;
 using BetterGenshinImpact.GameTask.AutoWood.Utils;
 using BetterGenshinImpact.GameTask.Common;
+using BetterGenshinImpact.GameTask.Common.Job;
 using BetterGenshinImpact.GameTask.Model.Area;
 using BetterGenshinImpact.Genshin.Settings;
-using BetterGenshinImpact.View.Drawable;
 using Microsoft.Extensions.Logging;
+using OpenCvSharp;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -31,8 +32,6 @@ public partial class AutoWoodTask : ISoloTask
 {
     public string Name => "自动伐木";
 
-    private AutoWoodAssets _assets;
-
     private bool _first = true;
 
     private WoodStatisticsPrinter _printer;
@@ -45,17 +44,23 @@ public partial class AutoWoodTask : ISoloTask
 
     private CancellationToken _ct;
 
+    private EnterAndExitWonderlandJob _enterAndExitWonderlandJob;
+
     public AutoWoodTask(WoodTaskParam taskParam)
     {
         this._taskParam = taskParam;
         _login3rdParty = new();
-        AutoWoodAssets.DestroyInstance();
     }
 
-    public Task Start(CancellationToken ct)
+    private static RecognitionObject GetRecognitionObject(string objectName, Region region)
     {
-        _assets = AutoWoodAssets.Instance;
-        _printer = new WoodStatisticsPrinter(_assets);
+        return RecognitionAssets.Get("AutoWood", objectName, region);
+    }
+
+    public async Task Start(CancellationToken ct)
+    {
+        _printer = new WoodStatisticsPrinter();
+        _enterAndExitWonderlandJob = new EnterAndExitWonderlandJob();
         var runTimeWatch = new Stopwatch();
         _ct = ct;
         _printer.Ct = _ct;
@@ -112,12 +117,12 @@ public partial class AutoWoodTask : ISoloTask
                     break;
                 }
 
-                Felling(_taskParam, i + 1 == _taskParam.WoodRoundNum);
-                VisionContext.Instance().DrawContent.ClearAll();
+                await Felling(_taskParam, i + 1 == _taskParam.WoodRoundNum);
+                TaskContext.Instance().Runtime?.MaskWindowDrawingBoard.ClearAll();
                 Sleep(500, _ct);
             }
 
-            return Task.CompletedTask;
+            return;
         }
         finally
         {
@@ -129,7 +134,7 @@ public partial class AutoWoodTask : ISoloTask
         }
     }
 
-    private partial class WoodStatisticsPrinter(AutoWoodAssets assert)
+    private partial class WoodStatisticsPrinter
     {
         public bool ReachedWoodMaxCount;
         public int NothingCount;
@@ -144,7 +149,8 @@ public partial class AutoWoodTask : ISoloTask
         private static readonly List<string> ExistWoods =
         [
             "悬铃木", "白梣木", "炬木", "椴木", "香柏木", "刺葵木", "柽木", "辉木", "业果木", "证悟木", "枫木", "垂香木",
-            "杉木", "竹节", "却砂木", "松木", "萃华木", "桦木", "孔雀木", "梦见木", "御伽木"
+            "杉木", "竹节", "却砂木", "松木", "萃华木", "桦木", "孔雀木", "梦见木", "御伽木",
+            "燃爆木", "桃椰子木", "灰灰楼林木", "白栗栎木"
         ];
 
         public CancellationToken Ct { get; set; }
@@ -226,8 +232,15 @@ public partial class AutoWoodTask : ISoloTask
         private string WoodTextAreaOcr()
         {
             // OCR识别文本区域
-            var woodCountRect = CaptureToRectArea().DeriveCrop(assert.WoodCountUpperRect);
-            return OcrFactory.Paddle.Ocr(woodCountRect.SrcGreyMat);
+            using var gameCaptureRegion = CaptureToRectArea();
+            var assetScale = Math.Min(gameCaptureRegion.Width / 1920d, 1d);
+            var woodCountRect = new Rect(
+                (int)(100 * assetScale),
+                (int)(450 * assetScale),
+                (int)(300 * assetScale),
+                (int)(250 * assetScale));
+            using var woodCountRegion = gameCaptureRegion.DeriveCrop(woodCountRect);
+            return OcrFactory.Paddle.Ocr(woodCountRegion.SrcMat);
         }
 
         private bool HasDetectedWoodText(string recognizedText)
@@ -381,7 +394,7 @@ public partial class AutoWoodTask : ISoloTask
         }
     }
 
-    private void Felling(WoodTaskParam taskParam, bool isLast = false)
+    private async Task Felling(WoodTaskParam taskParam, bool isLast = false)
     {
         // 1. 按 z 触发「王树瑞佑」
         PressZ(taskParam);
@@ -398,11 +411,19 @@ public partial class AutoWoodTask : ISoloTask
             if (_printer.WoodStatisticsAlwaysEmpty() || _printer.ReachedWoodMaxCount) return;
         }
 
-        // 2. 按下 ESC 打开菜单 并退出游戏
-        PressEsc(taskParam);
+        if (TaskContext.Instance().Config.AutoWoodConfig.UseWonderlandRefresh)
+        {
+            // 使用进出千星奇域刷新CD
+            await _enterAndExitWonderlandJob.Start(_ct);
+        }
+        else
+        {
+            // 2. 按下 ESC 打开菜单 并退出游戏
+            PressEsc(taskParam);
 
-        // 3. 等待进入游戏
-        EnterGame(taskParam);
+            // 3. 等待进入游戏
+            EnterGame(taskParam);
+        }
 
         // 手动 GC
         GC.Collect();
@@ -416,21 +437,21 @@ public partial class AutoWoodTask : ISoloTask
         if (_first)
         {
             using var contentRegion = CaptureToRectArea();
-            using var ra = contentRegion.Find(_assets.TheBoonOfTheElderTreeRo);
+            using var ra = contentRegion.Find(GetRecognitionObject("TheBoonOfTheElderTree", contentRegion));
             if (ra.IsEmpty())
             {
 #if !TEST_WITHOUT_Z_ITEM
                 throw new NormalEndException("请先装备小道具「王树瑞佑」！如果已经装备仍旧出现此提示，请重新仔细阅读文档中的《快速上手》！");
 #else
                 System.Threading.Thread.Sleep(2000);
-                Simulation.SendInput.SimulateAction(GIActions.QuickUseGadget);
+                InputHub.Foreground.SimulateAction(GIActions.QuickUseGadget);
                 Debug.WriteLine("[AutoWood] Z");
                 _first = false;
 #endif
             }
             else
             {
-                Simulation.SendInput.SimulateAction(GIActions.QuickUseGadget);
+                InputHub.Foreground.SimulateAction(GIActions.QuickUseGadget);
                 Debug.WriteLine("[AutoWood] Z");
                 _first = false;
             }
@@ -441,7 +462,7 @@ public partial class AutoWoodTask : ISoloTask
             {
                 Sleep(1, _ct);
                 using var contentRegion = CaptureToRectArea();
-                using var ra = contentRegion.Find(_assets.TheBoonOfTheElderTreeRo);
+                using var ra = contentRegion.Find(GetRecognitionObject("TheBoonOfTheElderTree", contentRegion));
                 if (ra.IsEmpty())
                 {
 #if !TEST_WITHOUT_Z_ITEM
@@ -451,7 +472,7 @@ public partial class AutoWoodTask : ISoloTask
 #endif
                 }
 
-                Simulation.SendInput.SimulateAction(GIActions.QuickUseGadget);
+                InputHub.Foreground.SimulateAction(GIActions.QuickUseGadget);
                 Debug.WriteLine("[AutoWood] Z");
                 Sleep(500, _ct);
             }, TimeSpan.FromSeconds(1), 120);
@@ -464,11 +485,11 @@ public partial class AutoWoodTask : ISoloTask
     private void PressEsc(WoodTaskParam taskParam)
     {
         SystemControl.FocusWindow(TaskContext.Instance().GameHandle);
-        Simulation.SendInput.Keyboard.KeyPress(VK.VK_ESCAPE);
+        InputHub.Foreground.Keyboard.KeyPress(VK.VK_ESCAPE);
         // if (TaskContext.Instance().Config.AutoWoodConfig.PressTwoEscEnabled)
         // {
         //     Sleep(1500, _cts);
-        //     Simulation.SendInput.Keyboard.KeyPress(VK.VK_ESCAPE);
+        //     InputHub.Foreground.Keyboard.KeyPress(VK.VK_ESCAPE);
         // }
         Debug.WriteLine("[AutoWood] Esc");
         Sleep(800, _ct);
@@ -479,10 +500,10 @@ public partial class AutoWoodTask : ISoloTask
             {
                 Sleep(1, _ct);
                 using var contentRegion = CaptureToRectArea();
-                using var ra = contentRegion.Find(_assets.MenuBagRo);
+                using var ra = contentRegion.Find(GetRecognitionObject("MenuBag", contentRegion));
                 if (ra.IsEmpty())
                 {
-                    Simulation.SendInput.Keyboard.KeyPress(VK.VK_ESCAPE);
+                    InputHub.Foreground.Keyboard.KeyPress(VK.VK_ESCAPE);
                     throw new RetryException("未检测到弹出菜单");
                 }
             }, TimeSpan.FromSeconds(1.2), 5);
@@ -500,9 +521,9 @@ public partial class AutoWoodTask : ISoloTask
 
         Sleep(500, _ct);
 
-        // 点击确认
+        // 点击退出到主界面确认
         using var contentRegion = CaptureToRectArea();
-        contentRegion.Find(_assets.ConfirmRo, ra =>
+        contentRegion.Find(GetRecognitionObject("Confirm", contentRegion), ra =>
         {
             ra.Click();
             Debug.WriteLine("[AutoWood] Click confirm button");
@@ -524,11 +545,11 @@ public partial class AutoWoodTask : ISoloTask
             Sleep(1, _ct);
 
             using var contentRegion = CaptureToRectArea();
-            using var ra = contentRegion.Find(_assets.EnterGameRo);
+            using var ra = contentRegion.Find(GetRecognitionObject("EnterGame", contentRegion));
             if (!ra.IsEmpty())
             {
                 clickCnt++;
-                GameCaptureRegion.GameRegion1080PPosClick(955, 666);
+                GameCaptureRegion.GameRegion1080PPosClick(960, 630);
                 Debug.WriteLine("[AutoWood] Click entry");
             }
             else

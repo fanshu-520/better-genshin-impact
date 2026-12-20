@@ -1,14 +1,12 @@
 ﻿using BetterGenshinImpact.Core.Config;
 using BetterGenshinImpact.GameTask.AutoFight.Model;
 using BetterGenshinImpact.GameTask.AutoFight.Script;
-using BetterGenshinImpact.GameTask.Model.Enum;
 using BetterGenshinImpact.Model;
 using BetterGenshinImpact.Service;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,18 +19,23 @@ namespace BetterGenshinImpact.GameTask.AutoFight;
 /// </summary>
 public class OneKeyFightTask : Singleton<OneKeyFightTask>
 {
-    public static readonly string HoldOnMode = "按住时重复";
+    public static readonly string HoldOnMode = "按住时重复(新)";
+    public static readonly string HoldFinishMode = "按住时重复(旧)";
     public static readonly string TickMode = "触发";
 
     private Dictionary<string, List<CombatCommand>>? _avatarMacros;
     private CancellationTokenSource? _cts = null;
     private Task? _fightTask;
 
-    private bool _isKeyDown = false;
-    private int activeMacroPriority = -1;
+    private volatile bool _isKeyDown = false;
+    private int _activeMacroPriority = -1;
     private DateTime _lastUpdateTime = DateTime.MinValue;
 
     private CombatScenes? _currentCombatScenes;
+    private Avatar? _lastMacroAvatar;
+    private readonly object _pressedKeysLock = new();
+    private readonly HashSet<string> _pressedKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pressedMouseKeys = new(StringComparer.OrdinalIgnoreCase);
 
     public void KeyDown()
     {
@@ -40,20 +43,22 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
         {
             return;
         }
+
         _isKeyDown = true;
-        if (activeMacroPriority != TaskContext.Instance().Config.MacroConfig.CombatMacroPriority || IsAvatarMacrosEdited())
+        if (_activeMacroPriority != TaskContext.Instance().Config.MacroConfig.CombatMacroPriority ||
+            IsAvatarMacrosEdited())
         {
-            activeMacroPriority = TaskContext.Instance().Config.MacroConfig.CombatMacroPriority;
+            _activeMacroPriority = TaskContext.Instance().Config.MacroConfig.CombatMacroPriority;
             _avatarMacros = LoadAvatarMacros();
             Logger.LogInformation("加载一键宏配置完成");
         }
 
-        if (IsHoldOnMode())
+        if (IsHoldOnMode() || IsHoldFinishMode())
         {
             if (_cts == null || _cts.Token.IsCancellationRequested)
             {
                 _cts = new CancellationTokenSource();
-                _fightTask = FightTask(_cts.Token);
+                _fightTask = FightTask(_cts.Token, IsHoldOnMode());
                 if (!_fightTask.IsCompleted)
                 {
                     _fightTask.Start();
@@ -65,7 +70,7 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
             if (_cts == null || _cts.Token.IsCancellationRequested)
             {
                 _cts = new CancellationTokenSource();
-                _fightTask = FightTask(_cts.Token);
+                _fightTask = FightTask(_cts.Token, false);
                 if (!_fightTask.IsCompleted)
                 {
                     _fightTask.Start();
@@ -86,9 +91,14 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
             return;
         }
 
-        if (IsHoldOnMode())
+        if (IsHoldOnMode() || IsHoldFinishMode())
         {
             _cts?.Cancel();
+            if (IsHoldOnMode())
+            {
+                // 新一键宏允许指令保持按下状态，松开热键时需要立即释放残留按键。
+                ReleasePressedMacroKeys();
+            }
         }
     }
 
@@ -126,16 +136,8 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
     /// <summary>
     /// 循环执行战斗宏
     /// </summary>
-    private Task FightTask(CancellationToken ct)
+    private Task FightTask(CancellationToken ct, bool releasePressedKeysOnStop)
     {
-        // 切换截图模式
-        var dispatcherCaptureMode = TaskTriggerDispatcher.Instance().GetCacheCaptureMode();
-        if (dispatcherCaptureMode != DispatcherCaptureModeEnum.CacheCaptureWithTrigger)
-        {
-            TaskTriggerDispatcher.Instance().SetCacheCaptureMode(DispatcherCaptureModeEnum.CacheCaptureWithTrigger);
-            Sleep(TaskContext.Instance().Config.TriggerInterval * 2, ct); // 等待缓存图像
-        }
-
         var imageRegion = CaptureToRectArea();
         var combatScenes = new CombatScenes().InitializeTeam(imageRegion);
         if (!combatScenes.CheckTeamInitialized())
@@ -154,40 +156,114 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
         {
             _currentCombatScenes = combatScenes;
         }
+
         // 找到出战角色
-        var activeAvatar = _currentCombatScenes.Avatars.First(avatar => avatar.IsActive(imageRegion));
+        // var activeAvatar = _currentCombatScenes.GetAvatars().First(avatar => avatar.IsActive(imageRegion));
+        var avatarName = _currentCombatScenes.CurrentAvatar(true, imageRegion, ct);
+        if (avatarName is null)
+        {
+            Logger.LogError("无法识别出战角色");
+            return Task.CompletedTask;
+        }
+
+        var activeAvatar = _currentCombatScenes.SelectAvatar(avatarName);
+        if (activeAvatar is null)
+        {
+            Logger.LogError("获取出战角色{Name}失败", avatarName);
+            return Task.CompletedTask;
+        }
+        if (releasePressedKeysOnStop)
+        {
+            // 新一键宏停止时要用同一个角色对象补发 KeyUp/MouseUp。
+            _lastMacroAvatar = activeAvatar;
+        }
 
         if (_avatarMacros != null && _avatarMacros.TryGetValue(activeAvatar.Name, out var combatCommands))
         {
-            return new Task(() =>
+            if (!releasePressedKeysOnStop)
             {
-                Logger.LogInformation("→ {Name}执行宏", activeAvatar.Name);
-                while (!ct.IsCancellationRequested && IsEnabled())
+                return new Task(() =>
                 {
-                    if (IsHoldOnMode() && !_isKeyDown)
+                    var round = 1;
+                    while (!ct.IsCancellationRequested && IsEnabled())
                     {
-                        break;
+                        Logger.LogInformation("→ {Name}执行宏 (第{Round}轮)", activeAvatar.Name, round);
+                        if ((IsHoldOnMode() || IsHoldFinishMode()) && !_isKeyDown)
+                        {
+                            break;
+                        }
+
+                        // 通用化战斗策略
+                        foreach (var command in combatCommands)
+                        {
+                            if (command.ActivatingRound != null && command.ActivatingRound.Count > 0 && !command.ActivatingRound.Contains(round))
+                            {
+                                // 跳过强制首轮指令
+                                continue;
+                            }
+                            command.Execute(activeAvatar);
+                        }
+                        round++;
                     }
 
-                    // 通用化战斗策略
-                    foreach (var command in combatCommands)
+                    Logger.LogInformation("→ {Name}停止宏", activeAvatar.Name);
+                });
+            }
+
+            // 新一键宏会追踪宏内按下的键，避免取消任务后键盘或鼠标状态残留。
+            return new Task(() =>
+            {
+                try
+                {
+                    var round = 1;
+                    while (!ct.IsCancellationRequested && IsEnabled())
                     {
-                        command.Execute(activeAvatar);
+                        Logger.LogInformation("→ {Name}执行宏 (第{Round}轮)", activeAvatar.Name, round);
+                        if ((IsHoldOnMode() || IsHoldFinishMode()) && !_isKeyDown)
+                        {
+                            break;
+                        }
+
+                        // 通用化战斗策略
+                        foreach (var command in combatCommands)
+                        {
+                            if (releasePressedKeysOnStop && (ct.IsCancellationRequested || !_isKeyDown))
+                            {
+                                // 新一键宏松开热键后不再继续执行后续指令，直接进入 finally 释放按键。
+                                break;
+                            }
+
+                            if (command.ActivatingRound != null && command.ActivatingRound.Count > 0 && !command.ActivatingRound.Contains(round))
+                            {
+                                // 跳过强制首轮指令
+                                continue;
+                            }
+                            ExecuteCommand(activeAvatar, command);
+                        }
+                        round++;
                     }
                 }
-                Logger.LogInformation("→ {Name}停止宏", activeAvatar.Name);
+                finally
+                {
+                    if (releasePressedKeysOnStop)
+                    {
+                        ReleasePressedMacroKeys(activeAvatar);
+                    }
+
+                    Logger.LogInformation("→ {Name}停止宏", activeAvatar.Name);
+                }
             });
         }
         else
         {
-            Logger.LogWarning("→ {Name}配置[{Priority}]为空，请先配置一键宏", activeAvatar.Name, activeMacroPriority);
+            Logger.LogWarning("→ {Name}配置[{Priority}]为空，请先配置一键宏", activeAvatar.Name, _activeMacroPriority);
             return Task.CompletedTask;
         }
     }
 
     public Dictionary<string, List<CombatCommand>> LoadAvatarMacros()
     {
-        var jsonPath = Global.Absolute("User/avatar_macro.json");
+        var jsonPath = GetAvatarMacroJsonPath();
         var json = File.ReadAllText(jsonPath);
         _lastUpdateTime = File.GetLastWriteTime(jsonPath);
         var avatarMacros = JsonSerializer.Deserialize<List<AvatarMacro>>(json, ConfigService.JsonOptions);
@@ -195,6 +271,7 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
         {
             return [];
         }
+
         var result = new Dictionary<string, List<CombatCommand>>();
         foreach (var avatarMacro in avatarMacros)
         {
@@ -204,15 +281,26 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
                 result.Add(avatarMacro.Name, commands);
             }
         }
+
         return result;
     }
 
     public bool IsAvatarMacrosEdited()
     {
         // 通过修改时间判断是否编辑过
-        var jsonPath = Global.Absolute("User/avatar_macro.json");
+        var jsonPath = GetAvatarMacroJsonPath();
         var lastWriteTime = File.GetLastWriteTime(jsonPath);
         return lastWriteTime > _lastUpdateTime;
+    }
+    
+    public static string GetAvatarMacroJsonPath()
+    {
+        var path = Global.Absolute("User/avatar_macro.json");
+        if (!File.Exists(path))
+        {
+            File.Copy(Global.Absolute("User/avatar_macro_default.json"), path);
+        }
+        return path;
     }
 
     public static bool IsEnabled()
@@ -225,8 +313,100 @@ public class OneKeyFightTask : Singleton<OneKeyFightTask>
         return TaskContext.Instance().Config.MacroConfig.CombatMacroHotkeyMode == HoldOnMode;
     }
 
+    public static bool IsHoldFinishMode()
+    {
+        return TaskContext.Instance().Config.MacroConfig.CombatMacroHotkeyMode == HoldFinishMode;
+    }
+
     public static bool IsTickMode()
     {
         return TaskContext.Instance().Config.MacroConfig.CombatMacroHotkeyMode == TickMode;
+    }
+
+    /// 新一键宏执行指令时记录按下状态，便于停止时释放未抬起的键。
+    private void ExecuteCommand(Avatar avatar, CombatCommand command)
+    {
+        command.Execute(avatar);
+
+        if (command.Method == Method.KeyDown)
+        {
+            TrackPressedKey(command.Args![0]);
+        }
+        else if (command.Method == Method.KeyUp)
+        {
+            TrackReleasedKey(command.Args![0]);
+        }
+        else if (command.Method == Method.MouseDown)
+        {
+            TrackPressedMouseKey(command.Args is { Count: > 0 } ? command.Args[0] : "left");
+        }
+        else if (command.Method == Method.MouseUp)
+        {
+            TrackReleasedMouseKey(command.Args is { Count: > 0 } ? command.Args[0] : "left");
+        }
+    }
+
+    private void TrackPressedKey(string key)
+    {
+        lock (_pressedKeysLock)
+        {
+            _pressedKeys.Add(key);
+        }
+    }
+
+    private void TrackReleasedKey(string key)
+    {
+        lock (_pressedKeysLock)
+        {
+            _pressedKeys.Remove(key);
+        }
+    }
+
+    private void TrackPressedMouseKey(string key)
+    {
+        lock (_pressedKeysLock)
+        {
+            _pressedMouseKeys.Add(key);
+        }
+    }
+
+    private void TrackReleasedMouseKey(string key)
+    {
+        lock (_pressedKeysLock)
+        {
+            _pressedMouseKeys.Remove(key);
+        }
+    }
+
+    /// <summary>
+    /// 释放新一键宏记录的键盘和鼠标按下状态。
+    /// </summary>
+    private void ReleasePressedMacroKeys(Avatar? avatar = null)
+    {
+        string[] keys;
+        string[] mouseKeys;
+        lock (_pressedKeysLock)
+        {
+            keys = [.. _pressedKeys];
+            mouseKeys = [.. _pressedMouseKeys];
+            _pressedKeys.Clear();
+            _pressedMouseKeys.Clear();
+        }
+
+        var releaseAvatar = avatar ?? _lastMacroAvatar;
+        if (releaseAvatar == null)
+        {
+            return;
+        }
+
+        foreach (var key in keys)
+        {
+            releaseAvatar.KeyUp(key);
+        }
+
+        foreach (var mouseKey in mouseKeys)
+        {
+            releaseAvatar.MouseUp(mouseKey);
+        }
     }
 }
